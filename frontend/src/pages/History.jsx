@@ -41,7 +41,7 @@ export default function History() {
         skip: (currentPage - 1) * ITEMS_PER_PAGE,
         search: localSearchQuery.trim(),
       });
-      if (requestId !== historyRequestId.current) return;
+      if (requestId !== historyRequestId.current) {return;}
       const results = data.entries || [];
       setHistory(
         results.map((r) => ({
@@ -64,7 +64,7 @@ export default function History() {
       );
       setTotalCount(data.totalCount || 0);
     } catch (err) {
-      if (requestId !== historyRequestId.current) return;
+      if (requestId !== historyRequestId.current) {return;}
       if (err instanceof ApiError) {
         setError(err.message || 'Failed to load history.');
       } else {
@@ -74,7 +74,7 @@ export default function History() {
       setTotalCount(0);
       console.error('Load history failed:', err);
     } finally {
-      if (requestId === historyRequestId.current) setIsLoading(false);
+      if (requestId === historyRequestId.current) {setIsLoading(false);}
     }
   };
 
@@ -94,9 +94,9 @@ export default function History() {
   // errorMessage field first, then common alternate property names, so the
   // View Logs modal reliably displays an error whenever one exists.
   const getErrorMessage = (log) => {
-    if (!log) return '';
-    if (log.errorMessage) return log.errorMessage;
-    if (log.error) return log.error;
+    if (!log) {return '';}
+    if (log.errorMessage) {return log.errorMessage;}
+    if (log.error) {return log.error;}
     return '';
   };
 
@@ -125,11 +125,11 @@ export default function History() {
   ].join('\n');
 
   const handlePrevPage = () => {
-    if (currentPage > 1) setCurrentPage((prev) => prev - 1);
+    if (currentPage > 1) {setCurrentPage((prev) => prev - 1);}
   };
 
   const handleNextPage = () => {
-    if (currentPage < totalPages) setCurrentPage((prev) => prev + 1);
+    if (currentPage < totalPages) {setCurrentPage((prev) => prev + 1);}
   };
 
   const totalPages = Math.ceil(totalCount / ITEMS_PER_PAGE) || 1;

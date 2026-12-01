@@ -12,6 +12,7 @@ const logger = createLogger('scheduler');
 
 let scheduledJob = null;
 let isRunning = false;
+const pendingTargetScans = new Set();
 
 const stateCache = new Map();
 
@@ -70,10 +71,10 @@ const pickNewer = (a, b) => {
   return aTime >= bTime ? a : b;
 };
 
-const getPreviousState = async (url) => {
+const getPreviousState = async (url, userId) => {
   if (isDbConnected()) {
     try {
-      const doc = await ScanResult.getLastResult(url);
+      const doc = await ScanResult.getLastResult(url, userId);
       return pickNewer(doc, stateCache.get(url));
     } catch (error) {
       logger.warn(
@@ -121,6 +122,7 @@ const persistResult = async (result, consecutiveFailures) => {
       responseTimeMs: result.responseTimeMs,
       error: result.error,
       consecutiveFailures,
+      userId: result.userId || null,
     });
     await scanDoc.save();
     return scanDoc;
@@ -140,6 +142,7 @@ const persistResult = async (result, consecutiveFailures) => {
           alertType: 'error',
           status: 'failed',
           recipientCount: 0,
+          userId: result.userId || null,
           error: `Persistence failed: ${error.message}`,
         });
       } catch (logErr) {
@@ -153,7 +156,7 @@ const persistResult = async (result, consecutiveFailures) => {
 };
 
 const runScanCycle = async (config, options = {}) => {
-  const { manual = false } = options;
+  const { manual = false, targetId = null } = options;
 
   if (isRunning) {
     logger.warn('Scan cycle already running; skipping this tick.');
@@ -167,11 +170,13 @@ const runScanCycle = async (config, options = {}) => {
     let csvTargets = [];
     let csvError = null;
 
-        if (!config.googleSheet || !config.googleSheet.csvUrl) {
+    // New target checks bypass the optional CSV fetch so a slow CSV source
+    // cannot delay the first status result for a just-created schedule.
+    if (!targetId && (!config.googleSheet || !config.googleSheet.csvUrl)) {
       logger.warn(
         'GOOGLE_SHEET_CSV_URL is not configured. The cycle will continue with database targets only.'
       );
-    } else {
+    } else if (!targetId) {
       try {
         csvTargets = await fetchTargetsFromCsv(config.googleSheet.csvUrl, config.scan.timeoutMs || 15000);
         logger.info(`Fetched ${csvTargets.length} target(s) from CSV.`);
@@ -204,7 +209,11 @@ const runScanCycle = async (config, options = {}) => {
     // --- Fetch active targets from the Target/Schedule database collection ---
     let dbTargets = [];
     try {
-      const activeTargets = await Target.find({ active: true }).lean();
+      const targetFilter = { active: true };
+      if (targetId) {
+        targetFilter._id = targetId;
+      }
+      const activeTargets = await Target.find(targetFilter).lean();
       dbTargets = activeTargets.map((t) => ({
         url: t.url,
         name: t.name || '',
@@ -213,6 +222,7 @@ const runScanCycle = async (config, options = {}) => {
         scheduleTime: t.scheduleTime || '00:00',
         frequency: t.frequency || '',
         _id: t._id.toString(),
+        userId: t.userId || null,
       }));
       logger.info(`Fetched ${dbTargets.length} active target(s) from database.`);
     } catch (error) {
@@ -256,9 +266,9 @@ const runScanCycle = async (config, options = {}) => {
       ? uniqueTargets
       : uniqueTargets.filter((t) => isTargetDue(t, now));
 
-        const results = await checkTargets(targets, {
+    const results = await checkTargets(targets, {
       timeoutMs: config.scan.timeoutMs,
-      maxRetries: config.scan.maxRetries,
+      maxRetries: targetId ? 0 : config.scan.maxRetries,
       concurrency: config.scan.concurrency,
     });
     logger.info(`Completed ${results.length} uptime check(s).`);
@@ -267,7 +277,7 @@ const runScanCycle = async (config, options = {}) => {
 
         for (const result of results) {
       try {
-        const previousResult = await getPreviousState(result.url);
+        const previousResult = await getPreviousState(result.url, result.userId);
         const consecutiveFailures = computeConsecutiveFailures(
           previousResult,
           result.status
@@ -343,7 +353,7 @@ const runScanCycle = async (config, options = {}) => {
                 );
               } catch (error) {
                 logger.error(
-                  `Failed to send \"${alertType}\" alert for ${result.name || result.url}: ${error.message}`
+                  `Failed to send "${alertType}" alert for ${result.name || result.url}: ${error.message}`
                 );
               }
             }
@@ -361,6 +371,17 @@ const runScanCycle = async (config, options = {}) => {
     logger.error(`Scan cycle failed: ${error.message}`);
   } finally {
     isRunning = false;
+    if (pendingTargetScans.size > 0) {
+      const targetIds = [...pendingTargetScans];
+      pendingTargetScans.clear();
+      setImmediate(() => {
+        targetIds.forEach((targetId) => {
+          triggerTargetScan(config, targetId).catch((error) => {
+            logger.error(`Queued initial scan failed for target ${targetId}: ${error.message}`);
+          });
+        });
+      });
+    }
   }
 };
 
@@ -413,10 +434,19 @@ const triggerManualScan = (config) => {
   return runScanCycle(config, { manual: true });
 };
 
+const triggerTargetScan = (config, targetId) => {
+  if (isRunning) {
+    pendingTargetScans.add(targetId);
+    return Promise.resolve();
+  }
+  return runScanCycle(config, { manual: true, targetId });
+};
+
 module.exports = {
   startScheduler,
   stopScheduler,
   triggerManualScan,
+  triggerTargetScan,
   runScanCycle,
   determineAlertType,
   computeConsecutiveFailures,

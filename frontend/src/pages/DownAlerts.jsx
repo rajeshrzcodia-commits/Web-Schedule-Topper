@@ -78,7 +78,7 @@ export default function DownAlerts() {
   };
 
   const filteredAlerts = alerts.filter((a) => {
-    if (!a) return false;
+    if (!a) {return false;}
     const q = (globalSearchQuery || '').toLowerCase();
     return (
       String(a.id || '').includes(q) ||

@@ -1,6 +1,8 @@
+import { useCallback } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Clock, Monitor, Activity, AlertCircle, History, Settings } from 'lucide-react';
+import { Clock, Monitor, Activity, AlertCircle, History, Settings, LogOut } from 'lucide-react';
 import logo from '../assets/mainlogo.png';
+import { useAuth } from '../context/AuthContext';
 import './Sidebar.css';
 
 const MENU = [
@@ -15,6 +17,7 @@ const MENU = [
 export default function Sidebar() {
   const location = useLocation();
   const navigate = useNavigate();
+  const { logout } = useAuth();
 
   const isActive = (route) => {
     if (route === '/dashboard') {
@@ -26,6 +29,11 @@ export default function Sidebar() {
   const handleClick = (route) => {
     navigate(route);
   };
+
+  const handleLogout = useCallback(async () => {
+    await logout();
+    navigate('/login', { replace: true });
+  }, [logout, navigate]);
 
   return (
     <nav className="sidebar">
@@ -62,6 +70,17 @@ export default function Sidebar() {
             </button>
           );
         })}
+        <div className="sidebar-footer">
+          <button
+            type="button"
+            className="sidebar-item sidebar-item-logout"
+            onClick={handleLogout}
+            aria-label="Logout"
+          >
+            <LogOut size={17} strokeWidth={2} className="sidebar-icon" />
+            <span className="sidebar-label">Logout</span>
+          </button>
+        </div>
       </div>
     </nav>
   );

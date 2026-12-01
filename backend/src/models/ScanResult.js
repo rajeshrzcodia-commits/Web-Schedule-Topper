@@ -37,6 +37,11 @@ const scanResultSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    userId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      index: true,
+    },
   },
   {
     timestamps: { createdAt: 'timestamp', updatedAt: false },
@@ -51,27 +56,41 @@ scanResultSchema.index(
   { expireAfterSeconds: retentionSeconds, name: 'scan_result_ttl' }
 );
 
-scanResultSchema.statics.getLastResult = async function (url) {
-  return this.findOne({ url }).sort({ timestamp: -1 }).lean();
+scanResultSchema.statics.getLastResult = async function (url, userId) {
+  const filter = { url };
+  if (userId) filter.userId = userId;
+  return this.findOne(filter).sort({ timestamp: -1 }).lean();
 };
 
 scanResultSchema.statics.getRecentResults = async function (
   url,
-  limit = 50
+  limit = 50,
+  userId
 ) {
-  return this.find({ url })
+  const filter = { url };
+  if (userId) filter.userId = userId;
+  return this.find(filter)
     .sort({ timestamp: -1 })
     .limit(limit)
     .lean();
 };
 
-scanResultSchema.statics.getLatestPerUrl = async function () {
-  return this.aggregate([
+scanResultSchema.statics.getLatestPerUrl = async function (userId) {
+  const pipeline = [
     { $sort: { timestamp: -1 } },
+  ];
+  if (userId) {
+    const userObjectId = mongoose.Types.ObjectId.isValid(userId)
+      ? new mongoose.Types.ObjectId(userId)
+      : userId;
+    pipeline.unshift({ $match: { userId: userObjectId } });
+  }
+  pipeline.push(
     { $group: { _id: '$url', doc: { $first: '$$ROOT' } } },
     { $replaceRoot: { newRoot: '$doc' } },
-    { $sort: { timestamp: -1 } },
-  ]).exec();
+    { $sort: { timestamp: -1 } }
+  );
+  return this.aggregate(pipeline).exec();
 };
 
 const ScanResult = mongoose.model('ScanResult', scanResultSchema);

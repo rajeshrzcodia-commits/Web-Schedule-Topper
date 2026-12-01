@@ -20,6 +20,7 @@ const recordEmailEvent = async ({ target, eventType, alertType = '', status, rec
       alertType,
       status,
       recipientCount,
+      userId: target.userId || null,
       error: error || null,
     });
   } catch (logError) {

@@ -1,6 +1,7 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import { Outlet, useNavigate, useLocation } from 'react-router-dom';
-import Sidebar from '../components/Sidebar';
+import { LogOut } from 'lucide-react';
+import logo from '../assets/logo.png';
 import { ROUTES } from '../config/routes';
 import { useAuth } from '../context/AuthContext';
 import './DashboardLayout.css';
@@ -16,10 +17,19 @@ const ROUTE_TITLES = {
   '/dashboard/alert-config': { title: 'Alert Config', subtitle: '' },
 };
 
+const MENU = [
+  { key: 'new-check', label: 'New Check', route: '/dashboard' },
+  { key: 'live-monitor', label: 'Live Monitor', route: '/dashboard/live-monitor' },
+  { key: 'active-schedules', label: 'Active Schedules', route: '/dashboard/active-schedules' },
+  { key: 'down-alerts-logs', label: 'Down Alerts & Logs', route: '/dashboard/down-alerts-logs' },
+  { key: 'history', label: 'History', route: '/dashboard/history' },
+  { key: 'alert-config', label: 'Alert Config', route: '/dashboard/alert-config' },
+];
+
 export default function DashboardLayout() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { user, logout, loading } = useAuth();
+  const { user, loading, logout } = useAuth();
   const [open, setOpen] = useState(false);
 
   // Isolated global search bar state — dedicated, separate hooks so there is
@@ -31,7 +41,18 @@ export default function DashboardLayout() {
   // Source list for the dropdown (populated by the Active Schedules view).
   const [availableSchedules, setAvailableSchedules] = useState([]);
 
+  // Active sliding indicator pill state
+  const navRef = useRef(null);
+  const [indicator, setIndicator] = useState({ left: 0, width: 0 });
+
   const routeInfo = ROUTE_TITLES[location.pathname] || { title: 'Dashboard', subtitle: '' };
+
+  const isActiveRoute = (route) => {
+    if (route === '/dashboard') {
+      return location.pathname === '/dashboard' || location.pathname.startsWith('/dashboard/new-check');
+    }
+    return location.pathname === route;
+  };
 
   // Page-transition safety: never carry search/filter state across routes so
   // switching pages during or after filtering never causes stale filters,
@@ -42,11 +63,42 @@ export default function DashboardLayout() {
     setSelectedFilter(null);
   }, [location.pathname]);
 
-  const handleLogout = useCallback(async () => {
-    setOpen(false);
-    await logout();
-    navigate('/login', { replace: true });
-  }, [logout, navigate]);
+  // Keep the indicator aligned to the active item as routes and available
+  // navigation space change. Coordinates are relative to its containing pill.
+  useLayoutEffect(() => {
+    const updateIndicator = () => {
+      if (!navRef.current) {
+        return;
+      }
+      const pill = navRef.current.querySelector('.dashboard-nav-pill');
+      const activeItem = pill?.querySelector('.dashboard-nav-item-active');
+      if (pill && activeItem) {
+        const rect = activeItem.getBoundingClientRect();
+        const pillRect = pill.getBoundingClientRect();
+        setIndicator({
+          left: rect.left - pillRect.left,
+          width: rect.width,
+        });
+      } else {
+        setIndicator({ left: 0, width: 0 });
+      }
+    };
+
+    updateIndicator();
+    const observer = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(updateIndicator)
+      : null;
+    if (observer && navRef.current) {
+      observer.observe(navRef.current);
+      const pill = navRef.current.querySelector('.dashboard-nav-pill');
+      if (pill) observer.observe(pill);
+    }
+    window.addEventListener('resize', updateIndicator);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', updateIndicator);
+    };
+  }, [location.pathname]);
 
   const handleClickOutside = useCallback((e) => {
     const container = document.querySelector('.dashboard-header');
@@ -80,24 +132,19 @@ export default function DashboardLayout() {
   if (loading) {
     return (
       <div className="dashboard">
-        <aside className="dashboard-sidebar">
-          <Sidebar />
-        </aside>
-        <div className="dashboard-body">
-          <header className="dashboard-header">
-            <div className="dashboard-header-branding">
-              <h1 className="dashboard-title">{routeInfo.title}</h1>
-              {routeInfo.subtitle && (
-                <p className="dashboard-subtitle">{routeInfo.subtitle}</p>
-              )}
-            </div>
-          </header>
-          <main className="dashboard-content">
-            <div style={{ padding: '40px 48px', color: 'var(--muted)', fontSize: 14 }}>
-              Loading session…
-            </div>
-          </main>
-        </div>
+        <header className="dashboard-header">
+          <div className="dashboard-header-branding">
+            <h1 className="dashboard-title">{routeInfo.title}</h1>
+            {routeInfo.subtitle && (
+              <p className="dashboard-subtitle">{routeInfo.subtitle}</p>
+            )}
+          </div>
+        </header>
+        <main className="dashboard-content">
+          <div style={{ padding: '40px 48px', color: 'var(--muted)', fontSize: 14 }}>
+            Loading session…
+          </div>
+        </main>
       </div>
     );
   }
@@ -131,11 +178,16 @@ export default function DashboardLayout() {
     setSearchDropdownOpen(false);
   };
 
+  const handleLogout = useCallback(async () => {
+    await logout();
+    navigate('/login', { replace: true });
+  }, [logout, navigate]);
+
   const queryLower = (globalSearchQuery || '').toLowerCase();
   const dropdownOptions = queryLower === ''
     ? []
     : availableSchedules.filter((s) => {
-        if (!s) return false;
+        if (!s) {return false;}
         const name = String(s.name || '').toLowerCase();
         const url = String(s.url || '').toLowerCase();
         return name.includes(queryLower) || url.includes(queryLower);
@@ -143,17 +195,46 @@ export default function DashboardLayout() {
 
   return (
     <div className="dashboard">
-      <aside className="dashboard-sidebar">
-        <Sidebar />
-      </aside>
-      <div className="dashboard-body">
-        <header className="dashboard-header">
-          <div className="dashboard-header-branding">
-            <h1 className="dashboard-title">{routeInfo.title}</h1>
-            {routeInfo.subtitle && (
-              <p className="dashboard-subtitle">{routeInfo.subtitle}</p>
+      <header className="dashboard-header">
+        <div className="dashboard-navbar">
+          <div className="dashboard-brand" onClick={() => navigate('/dashboard')}>
+            {logo && (
+              <img
+                src={logo}
+                alt="Web Schedule Topper"
+                className="dashboard-brand-logo"
+                onError={(e) => {
+                  e.target.style.display = 'none';
+                }}
+              />
             )}
+            <div className="dashboard-brand-name">
+              <span className="dashboard-brand-line-1">Web Schedule</span>
+              <span className="dashboard-brand-line-2">Topper</span>
+            </div>
           </div>
+          <nav className="dashboard-nav" ref={navRef}>
+            <div className="dashboard-nav-pill">
+              <div
+                className="dashboard-nav-indicator"
+                style={{ transform: `translateX(${indicator.left}px)`, width: indicator.width }}
+              />
+              {MENU.map((item) => {
+                const active = isActiveRoute(item.route);
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    className={`dashboard-nav-item ${active ? 'dashboard-nav-item-active' : ''}`}
+                    onClick={() => navigate(item.route)}
+                    aria-pressed={active}
+                  >
+                    <span className="dashboard-nav-label">{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
           <div className="dashboard-header-actions">
             <div className="dashboard-search-wrapper">
               <input
@@ -259,14 +340,23 @@ export default function DashboardLayout() {
                 <div
                   className="dashboard-dropdown-item dashboard-dropdown-item-logout"
                   onClick={handleLogout}
+                  aria-label="Logout"
                 >
+                  <LogOut size={16} strokeWidth={2} className="dashboard-nav-icon" />
                   <span className="dashboard-dropdown-label">Logout</span>
                 </div>
               </div>
             )}
           </div>
-        </header>
+        </div>
+      </header>
         <main className="dashboard-content">
+          <div className="dashboard-page-heading">
+            <h1 className="dashboard-page-title">{routeInfo.title}</h1>
+            {routeInfo.subtitle && (
+              <p className="dashboard-page-subtitle">{routeInfo.subtitle}</p>
+            )}
+          </div>
           <Outlet
             context={{
               user,
@@ -281,7 +371,6 @@ export default function DashboardLayout() {
             }}
           />
         </main>
-      </div>
     </div>
   );
 }

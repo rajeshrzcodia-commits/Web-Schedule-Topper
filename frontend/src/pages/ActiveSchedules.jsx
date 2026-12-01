@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useOutletContext, useNavigate } from 'react-router-dom';
-import { fetchTargets, deleteTarget, updateTarget } from '../api/endpoints';
+import { fetchTargets, fetchLatestResults, deleteTarget, updateTarget } from '../api/endpoints';
 import { ApiError } from '../api/client';
 import './ActiveSchedules.css';
 
@@ -21,9 +21,24 @@ export default function ActiveSchedules() {
       setIsLoading(true);
       setError(null);
       try {
-        const data = await fetchTargets();
+        const [data, latestData] = await Promise.all([
+          fetchTargets(),
+          fetchLatestResults(),
+        ]);
         const list = data.targets || [];
-        setSchedules(list);
+        const resultByUrl = new Map(
+          (latestData.results || [])
+            .filter((result) => result.url)
+            .map((result) => [result.url, result])
+        );
+        setSchedules(list.map((schedule) => {
+          const result = resultByUrl.get(schedule.url);
+          return {
+            ...schedule,
+            httpCode: Number.isFinite(result?.statusCode) ? result.statusCode : null,
+            lastCheckAt: result?.timestamp || null,
+          };
+        }));
         // Register schedules with the layout so the top global search bar can
         // show matching schedule names/URLs in its dropdown.
         setAvailableSchedules?.(list);
@@ -42,7 +57,7 @@ export default function ActiveSchedules() {
   }, []);
 
   const filtered = schedules.filter((s) => {
-    if (!s) return false;
+    if (!s) {return false;}
     // A click-to-filter selection takes precedence: show only that item.
     if (selectedFilter) {
       const name = String(s.name || '').toLowerCase();
@@ -54,7 +69,7 @@ export default function ActiveSchedules() {
     }
     // Live query filter (clearing the input restores all items).
     const q = (globalSearchQuery || '').toLowerCase();
-    if (!q) return true;
+    if (!q) {return true;}
     return (
       String(s.name || '').toLowerCase().includes(q) ||
       String(s.url || '').toLowerCase().includes(q)
@@ -68,12 +83,8 @@ export default function ActiveSchedules() {
       ? `No schedules match "${globalSearchQuery}".`
       : 'No schedules found. Submit a new uptime check to get started.';
 
-  const handleAddNew = () => {
-    navigate('/dashboard/new-check');
-  };
-
   const handleDelete = async (id) => {
-    if (!window.confirm('Delete this schedule?')) return;
+    if (!window.confirm('Delete this schedule?')) {return;}
     try {
       await deleteTarget(id);
       setSchedules((prev) => prev.filter((s) => s._id !== id));
@@ -105,6 +116,18 @@ export default function ActiveSchedules() {
 
   const statusLabel = (s) => (s.active ? 'Active' : 'Inactive');
 
+  const formatLastCheck = (timestamp) => {
+    if (!timestamp) {
+      return '-';
+    }
+    const date = new Date(timestamp);
+    if (!Number.isFinite(date.getTime())) {
+      return '-';
+    }
+    const pad = (value) => String(value).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  };
+
   return (
     <div className="active-schedules-page">
       {error && (
@@ -122,11 +145,11 @@ export default function ActiveSchedules() {
                 <tr>
                   <th className="active-schedules-th-id">ID</th>
                   <th>Schedule Name</th>
-                  <th>Target URL / Sheet Name</th>
+                  <th className="active-schedules-th-http-code">HTTP Code</th>
                   <th>Check Frequency</th>
-                  <th>Last Checked</th>
+                  <th>Last Check</th>
                   <th>Status</th>
-                  <th className="active-schedules-th-actions">Actions</th>
+                  <th className="active-schedules-th-actions">Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -136,9 +159,9 @@ export default function ActiveSchedules() {
                     <td>
                       <div className="active-schedules-name">{s.name || '-'}</div>
                     </td>
-                    <td className="active-schedules-url">{s.url}</td>
+                    <td className="active-schedules-http-code">{s.httpCode ?? '-'}</td>
                     <td>{s.frequency || '-'}</td>
-                    <td>{s.updatedAt || s.createdAt || '-'}</td>
+                    <td>{formatLastCheck(s.lastCheckAt)}</td>
                     <td>
                       <span className={`active-schedules-badge active-schedules-badge-${s.active ? 'up' : 'down'}`}>
                         {statusLabel(s)}

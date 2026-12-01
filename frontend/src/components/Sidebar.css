@@ -6,9 +6,13 @@
   --ink: #111827;
   --muted: #6B7280;
   --border: #E5E7EB;
-  --sidebar-bg: #000000;
-  --sidebar-item-hover: rgba(34, 197, 94, 0.15);
-  --sidebar-item-active-bg: #22C55E;
+  --sidebar-bg: #161b22;
+  --sidebar-item-hover: rgba(217, 138, 78, 0.08);
+  --sidebar-item-active-bg: rgba(217, 138, 78, 0.14);
+  --sidebar-item-active-text: #e09a5c;
+  --sidebar-item-active-border: #d98a4e;
+  --sidebar-item-inactive-text: #94a3b8;
+  --sidebar-copper-glow: rgba(217, 138, 78, 0.25);
 }
 
 *,
@@ -63,6 +67,7 @@
   display: flex;
   flex-direction: column;
   padding: 14px 0;
+  flex: 1;
 }
 
 .sidebar-item {
@@ -73,6 +78,7 @@
   padding: 11px 20px;
   background: transparent;
   border: none;
+  border-left: 4px solid transparent;
   border-right: 4px solid transparent;
   text-align: left;
   cursor: pointer;
@@ -82,7 +88,7 @@
     Roboto, 'Helvetica Neue', Arial, sans-serif;
   font-size: 15px;
   font-weight: 600;
-  color: #ffffff;
+  color: var(--sidebar-item-inactive-text);
 }
 
 .sidebar-item:hover:not(.sidebar-item-active) {
@@ -90,11 +96,17 @@
   color: #ffffff;
 }
 
+.sidebar-item:active {
+  transform: scale(0.98);
+  box-shadow: 0 0 0 3px var(--sidebar-copper-glow);
+}
+
 .sidebar-item-active {
   background: var(--sidebar-item-active-bg);
-  color: #ffffff;
-  border-right-color: var(--brand);
-  border-radius: 50px;
+  color: var(--sidebar-item-active-text);
+  border-left: 4px solid var(--sidebar-item-active-border);
+  border-right-color: transparent;
+  border-radius: 10px;
   height: 44px;
   box-sizing: border-box;
   padding: 11px 20px;
@@ -102,15 +114,34 @@
 }
 
 .sidebar-item-active .sidebar-icon {
+  color: var(--sidebar-item-active-text);
+}
+
+.sidebar-item-logout {
+  color: var(--sidebar-item-inactive-text);
+}
+
+.sidebar-item-logout:hover:not(.sidebar-item-active) {
+  background: var(--sidebar-item-hover);
   color: #ffffff;
 }
 
+.sidebar-item-logout:active {
+  transform: scale(0.98);
+  box-shadow: 0 0 0 3px var(--sidebar-copper-glow);
+}
+
 .sidebar-icon {
-  color: #ffffff;
+  color: var(--sidebar-item-inactive-text);
   flex-shrink: 0;
   opacity: 0.95;
 }
 
 .sidebar-label {
   white-space: nowrap;
+}
+
+.sidebar-footer {
+  margin-top: auto;
+  padding: 0 20px 26px;
 }

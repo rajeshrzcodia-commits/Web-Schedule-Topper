@@ -39,6 +39,11 @@ const targetSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    userId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      index: true,
+    },
   },
   {
     timestamps: { createdAt: 'createdAt', updatedAt: 'updatedAt' },

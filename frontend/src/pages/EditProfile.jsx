@@ -28,7 +28,7 @@ export default function EditProfile() {
     setSaved(false);
 
     const updates = {};
-    if (fullName.trim()) updates.name = fullName.trim();
+    if (fullName.trim()) {updates.name = fullName.trim();}
 
     // Only attempt password change if newPassword is provided.
     if (newPassword) {

@@ -32,7 +32,7 @@ export class ApiError extends Error {
  * Default implementation clears localStorage session and reloads to login.
  */
 let onUnauthorized = () => {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined') {return;}
   try {
     localStorage.removeItem('wst_token');
     localStorage.removeItem('wst_user');

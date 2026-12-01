@@ -38,20 +38,20 @@ export function AuthContextProvider({ children }) {
 
       if (!storedToken) {
         clearSession();
-        if (active) setLoading(false);
+        if (active) {setLoading(false);}
         return;
       }
 
       setToken(storedToken);
     try {
         const data = await fetchCurrentUser();
-        if (!data?.user) throw new Error('Session validation returned no user');
+        if (!data?.user) {throw new Error('Session validation returned no user');}
         setUser(data.user);
         try { localStorage.setItem(USER_KEY, JSON.stringify(data.user)); } catch {}
       } catch {
         clearSession();
       } finally {
-        if (active) setLoading(false);
+        if (active) {setLoading(false);}
       }
     };
 
@@ -107,7 +107,7 @@ export function AuthContextProvider({ children }) {
     return request;
   }, [clearSession]);
 
-  const isAuthenticated = !!user && !!token;
+  const isAuthenticated = Boolean(user) && Boolean(token);
 
   const value = {
     user,

@@ -1,5 +1,5 @@
 import { useState, useCallback } from 'react';
-import { useOutletContext, useNavigate } from 'react-router-dom';
+import { useOutletContext } from 'react-router-dom';
 import { Mail, Slack, Link, AlertCircle, CheckCircle, Save, Phone } from 'lucide-react';
 import './AlertConfig.css';
 
@@ -7,7 +7,6 @@ const DEFAULT_EMAIL = 'default_user@example.com';
 
 export default function AlertConfig() {
   const { user } = useOutletContext() || {};
-  const navigate = useNavigate();
 
   const [toast, setToast] = useState(null);
 

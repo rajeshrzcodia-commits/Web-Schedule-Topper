@@ -49,10 +49,10 @@ export const deleteTarget = (id) => apiClient.delete(`/api/targets/${id}`);
  */
 export const fetchResults = (params = {}) => {
   const query = new URLSearchParams();
-  if (params.url) query.set('url', params.url);
-  if (params.status) query.set('status', params.status);
-  if (params.limit) query.set('limit', String(params.limit));
-  if (params.skip !== undefined) query.set('skip', String(params.skip));
+  if (params.url) {query.set('url', params.url);}
+  if (params.status) {query.set('status', params.status);}
+  if (params.limit) {query.set('limit', String(params.limit));}
+  if (params.skip !== undefined) {query.set('skip', String(params.skip));}
   const qs = query.toString() ? `?${query.toString()}` : '';
   return apiClient.get(`/api/results${qs}`);
 };
@@ -60,9 +60,9 @@ export const fetchResults = (params = {}) => {
 /** List paginated scan and email event history. */
 export const fetchHistory = (params = {}) => {
   const query = new URLSearchParams();
-  if (params.search) query.set('search', params.search);
-  if (params.limit) query.set('limit', String(params.limit));
-  if (params.skip !== undefined) query.set('skip', String(params.skip));
+  if (params.search) {query.set('search', params.search);}
+  if (params.limit) {query.set('limit', String(params.limit));}
+  if (params.skip !== undefined) {query.set('skip', String(params.skip));}
   const qs = query.toString() ? `?${query.toString()}` : '';
   return apiClient.get(`/api/history${qs}`);
 };

@@ -6,6 +6,10 @@ const logger = createLogger('auth');
 
 const PUBLIC_PATHS = new Set(['/health', '/health/live']);
 
+// Exempt all auth routes from the global API-key check so local login/register
+// and Google Sign-In work without requiring x-api-key.
+const AUTH_PATH_PREFIX = '/api/auth';
+
 const safeCompare = (a, b) => {
   const bufA = Buffer.from(String(a));
   const bufB = Buffer.from(String(b));
@@ -20,6 +24,9 @@ const apiKeyAuth = (req, res, next) => {
 
   // Vercel cron requests authenticate through the route's x-vercel-cron check.
   if (req.method === 'POST' && req.path === '/api/cron') return next();
+
+  // Exempt all /api/auth routes so login/register/Google work without an API key.
+  if (req.path.startsWith(AUTH_PATH_PREFIX)) return next();
 
   if (!config.apiKey) return next();
   if (PUBLIC_PATHS.has(req.path)) return next();

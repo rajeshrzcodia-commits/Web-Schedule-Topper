@@ -15,6 +15,7 @@ export default function Login() {
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [username, setUsername] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [errors, setErrors] = useState({});
@@ -29,11 +30,11 @@ export default function Login() {
   const next = new URLSearchParams(location.search).get('next');
 
   useEffect(() => {
-    if (isAuthenticated) navigate(next || '/dashboard', { replace: true });
+    if (isAuthenticated) {navigate(next || '/dashboard', { replace: true });}
   }, [isAuthenticated, navigate, next]);
 
   useEffect(() => {
-    if (new URLSearchParams(location.search).get('mode') === 'register') setMode('register');
+    if (new URLSearchParams(location.search).get('mode') === 'register') {setMode('register');}
   }, [location.search]);
 
   useEffect(() => {
@@ -61,16 +62,19 @@ export default function Login() {
     event.preventDefault();
     clearErrors();
     const nextErrors = {};
-    if (!email.trim()) nextErrors.email = 'Email/Username is required';
-    if (!password) nextErrors.password = 'Password is required';
+    const identifier = email.trim();
+    if (!identifier) {nextErrors.email = 'Please enter your email, username, or name';}
+    if (!password) {nextErrors.password = 'Please enter your password';}
     setErrors(nextErrors);
-    if (Object.keys(nextErrors).length) return;
+    if (Object.keys(nextErrors).length) {return;}
     setIsSubmitting(true);
     try {
-      await login(email.trim(), password);
+      await login(identifier, password);
       navigate(next || '/dashboard', { replace: true });
     } catch (error) {
-      setSubmitError(error instanceof ApiError ? error.message : 'Sign in failed. Please try again.');
+      setSubmitError(error instanceof ApiError && error.status === 401
+        ? 'Invalid email/username or password'
+        : error instanceof ApiError ? error.message : 'Sign in failed. Please try again.');
     } finally {
       setIsSubmitting(false);
     }
@@ -80,18 +84,28 @@ export default function Login() {
     event.preventDefault();
     clearErrors();
     const nextErrors = {};
-    if (!name.trim()) nextErrors.name = 'Full name is required';
-    if (!email.trim()) nextErrors.email = 'Email is required';
-    else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) nextErrors.email = 'Invalid email address';
-    if (!password) nextErrors.password = 'Password is required';
-    else if (password.length < 6) nextErrors.password = 'Password must be at least 6 characters';
-    if (!confirmPassword) nextErrors.confirmPassword = 'Please confirm your password';
-    else if (confirmPassword !== password) nextErrors.confirmPassword = 'Passwords do not match';
+    if (!name.trim()) {nextErrors.name = 'Full name is required';}
+    if (!email.trim()) {nextErrors.email = 'Email is required';}
+    else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {nextErrors.email = 'Invalid email address';}
+    if (!password) {nextErrors.password = 'Password is required';}
+    else if (password.length < 8) {nextErrors.password = 'Password must be at least 8 characters';}
+    else if (!/[A-Z]/.test(password)) {nextErrors.password = 'Password must contain at least one uppercase letter';}
+    else if (!/[0-9]/.test(password)) {nextErrors.password = 'Password must contain at least one number';}
+    if (!confirmPassword) {nextErrors.confirmPassword = 'Please confirm your password';}
+    else if (confirmPassword !== password) {nextErrors.confirmPassword = 'Passwords do not match';}
+    if (username.trim() && !/^[a-z0-9_]{3,30}$/.test(username.trim().toLowerCase())) {
+      nextErrors.username = 'Username must be 3–30 lowercase letters, numbers, or underscores';
+    }
     setErrors(nextErrors);
-    if (Object.keys(nextErrors).length) return;
+    if (Object.keys(nextErrors).length) {return;}
     setIsSubmitting(true);
     try {
-      await register({ name: name.trim(), email: email.trim(), password });
+      await register({
+        name: name.trim(),
+        email: email.trim(),
+        password,
+        username: username.trim().toLowerCase() || undefined,
+      });
       navigate(next || '/dashboard', { replace: true });
     } catch (error) {
       setSubmitError(error instanceof ApiError ? error.message : 'Registration failed. Please try again.');
@@ -124,7 +138,7 @@ export default function Login() {
   };
 
   useEffect(() => {
-    if (!googleReady || !import.meta.env.VITE_GOOGLE_CLIENT_ID || googleInitialized.current) return;
+    if (!googleReady || !import.meta.env.VITE_GOOGLE_CLIENT_ID || googleInitialized.current) {return;}
     try {
       window.google.accounts.id.initialize({
         client_id: import.meta.env.VITE_GOOGLE_CLIENT_ID,
@@ -146,7 +160,7 @@ export default function Login() {
           <h1 id="login-title" className="login-title auth-title">Web Schedule Topper</h1>
           <p className="login-subtitle auth-subtitle">{mode === 'signin' ? 'Welcome Back' : 'Create your account'}</p>
 
-          {submitError && <div className="auth-error-banner" role="alert">{submitError}</div>}
+          {submitError && mode !== 'signin' && <div className="auth-error-banner" role="alert">{submitError}</div>}
 
           {mode === 'signin' && <>
             {googleScriptError ? <p className="auth-google-note" role="status">{googleScriptError}</p>
@@ -172,23 +186,40 @@ export default function Login() {
             <form onSubmit={handleSignIn} className="login-form auth-form" noValidate>
               <div className="field auth-field">
                 <label className="field-label auth-field-label" htmlFor="login-email">Email/Username</label>
-                <div className="input-wrapper auth-input-wrapper"><input id="login-email" type="email" placeholder="Email / Username" className={`field-input auth-field-input ${errors.email ? 'auth-field-input-error' : ''}`} value={email} onChange={(event) => { setEmail(event.target.value); if (errors.email) setErrors({ ...errors, email: '' }); }} autoComplete="email" autoCapitalize="none" spellCheck={false} /></div>
+                <div className="input-wrapper auth-input-wrapper"><input id="login-email" type="text" placeholder="Email / Username" className={`field-input auth-field-input ${errors.email ? 'auth-field-input-error' : ''}`} value={email} onChange={(event) => { setEmail(event.target.value); if (errors.email) {setErrors({ ...errors, email: '' });} }} autoComplete="email" autoCapitalize="none" spellCheck={false} /></div>
                 {errors.email && <p className="error-message auth-field-error">{errors.email}</p>}
               </div>
               <div className="field auth-field">
                 <label className="field-label auth-field-label" htmlFor="login-password">Password</label>
-                <div className="input-wrapper auth-input-wrapper"><input id="login-password" type={showPassword ? 'text' : 'password'} placeholder="Password" className={`field-input auth-field-input ${errors.password ? 'auth-field-input-error' : ''}`} value={password} onChange={(event) => { setPassword(event.target.value); if (errors.password) setErrors({ ...errors, password: '' }); }} autoComplete="current-password" /><button type="button" className="password-toggle" onClick={() => setShowPassword(!showPassword)} aria-label={showPassword ? 'Hide password' : 'Show password'}>{showPassword ? <EyeOff size={18} strokeWidth={2.5} /> : <Eye size={18} strokeWidth={2.5} />}</button></div>
+                <div className="input-wrapper auth-input-wrapper"><input id="login-password" type={showPassword ? 'text' : 'password'} placeholder="Password" className={`field-input auth-field-input ${errors.password ? 'auth-field-input-error' : ''}`} value={password} onChange={(event) => { setPassword(event.target.value); if (errors.password) {setErrors({ ...errors, password: '' });} }} autoComplete="current-password" /><button type="button" className="password-toggle" onClick={() => setShowPassword(!showPassword)} aria-label={showPassword ? 'Hide password' : 'Show password'}>{showPassword ? <EyeOff size={18} strokeWidth={2.5} /> : <Eye size={18} strokeWidth={2.5} />}</button></div>
                 {errors.password && <p className="error-message auth-field-error">{errors.password}</p>}
               </div>
               <div className="forgot-wrapper"><a href="#" className="forgot-link" onClick={(event) => event.preventDefault()}>Forgot Password?</a></div>
+              {submitError && <div className="auth-error-banner" role="alert">{submitError}</div>}
               <button type="submit" className="btn-signin auth-btn-signin" disabled={isSubmitting}>{isSubmitting ? 'Signing in...' : 'Sign In'}</button>
             </form>
           ) : (
             <form onSubmit={handleRegister} className="login-form auth-form" noValidate>
-              <div className="field auth-field"><label className="field-label auth-field-label" htmlFor="register-name">Full Name</label><div className="input-wrapper auth-input-wrapper"><input id="register-name" type="text" placeholder="John Doe" className={`field-input auth-field-input ${errors.name ? 'auth-field-input-error' : ''}`} value={name} onChange={(event) => { setName(event.target.value); if (errors.name) setErrors({ ...errors, name: '' }); }} autoComplete="name" /></div>{errors.name && <p className="error-message auth-field-error">{errors.name}</p>}</div>
-              <div className="field auth-field"><label className="field-label auth-field-label" htmlFor="register-email">Email Address</label><div className="input-wrapper auth-input-wrapper"><input id="register-email" type="email" placeholder="you@example.com" className={`field-input auth-field-input ${errors.email ? 'auth-field-input-error' : ''}`} value={email} onChange={(event) => { setEmail(event.target.value); if (errors.email) setErrors({ ...errors, email: '' }); }} autoComplete="email" autoCapitalize="none" spellCheck={false} /></div>{errors.email && <p className="error-message auth-field-error">{errors.email}</p>}</div>
-              <div className="field auth-field"><label className="field-label auth-field-label" htmlFor="register-password">Password</label><div className="input-wrapper auth-input-wrapper"><input id="register-password" type={showPassword ? 'text' : 'password'} placeholder="Password" className={`field-input auth-field-input ${errors.password ? 'auth-field-input-error' : ''}`} value={password} onChange={(event) => { setPassword(event.target.value); if (errors.password) setErrors({ ...errors, password: '' }); }} autoComplete="new-password" /><button type="button" className="password-toggle" onClick={() => setShowPassword(!showPassword)} aria-label={showPassword ? 'Hide password' : 'Show password'}>{showPassword ? <EyeOff size={18} strokeWidth={2.5} /> : <Eye size={18} strokeWidth={2.5} />}</button></div>{errors.password && <p className="error-message auth-field-error">{errors.password}</p>}</div>
-              <div className="field auth-field"><label className="field-label auth-field-label" htmlFor="register-confirm-password">Confirm Password</label><div className="input-wrapper auth-input-wrapper"><input id="register-confirm-password" type={showConfirmPassword ? 'text' : 'password'} placeholder="Confirm Password" className={`field-input auth-field-input ${errors.confirmPassword ? 'auth-field-input-error' : ''}`} value={confirmPassword} onChange={(event) => { setConfirmPassword(event.target.value); if (errors.confirmPassword) setErrors({ ...errors, confirmPassword: '' }); }} autoComplete="new-password" /><button type="button" className="password-toggle" onClick={() => setShowConfirmPassword(!showConfirmPassword)} aria-label={showConfirmPassword ? 'Hide password' : 'Show password'}>{showConfirmPassword ? <EyeOff size={18} strokeWidth={2.5} /> : <Eye size={18} strokeWidth={2.5} />}</button></div>{errors.confirmPassword && <p className="error-message auth-field-error">{errors.confirmPassword}</p>}</div>
+              <div className="field auth-field"><label className="field-label auth-field-label" htmlFor="register-name">Full Name</label><div className="input-wrapper auth-input-wrapper"><input id="register-name" type="text" placeholder="Your full name" className={`field-input auth-field-input ${errors.name ? 'auth-field-input-error' : ''}`} value={name} onChange={(event) => { setName(event.target.value); if (errors.name) {setErrors({ ...errors, name: '' });} }} autoComplete="name" /></div>{errors.name && <p className="error-message auth-field-error">{errors.name}</p>}</div>
+              <div className="field auth-field"><label className="field-label auth-field-label" htmlFor="register-email">Email Address</label><div className="input-wrapper auth-input-wrapper"><input id="register-email" type="email" placeholder="your@gmail.com" className={`field-input auth-field-input ${errors.email ? 'auth-field-input-error' : ''}`} value={email} onChange={(event) => { setEmail(event.target.value); if (errors.email) {setErrors({ ...errors, email: '' });} }} autoComplete="email" autoCapitalize="none" spellCheck={false} /></div>{errors.email && <p className="error-message auth-field-error">{errors.email}</p>}</div>
+              <div className="field auth-field"><label className="field-label auth-field-label" htmlFor="register-username">Username (optional)</label><div className="input-wrapper auth-input-wrapper"><input id="register-username" type="text" placeholder="your_username" className={`field-input auth-field-input ${errors.username ? 'auth-field-input-error' : ''}`} value={username} onChange={(event) => { setUsername(event.target.value); if (errors.username) {setErrors({ ...errors, username: '' });} }} autoComplete="username" /></div>{errors.username && <p className="error-message auth-field-error">{errors.username}</p>}</div>
+              <div className="field auth-field">
+                <label className="field-label auth-field-label" htmlFor="register-password">Password</label>
+                <div className="input-wrapper auth-input-wrapper"><input id="register-password" type={showPassword ? 'text' : 'password'} placeholder="Password" className={`field-input auth-field-input ${errors.password ? 'auth-field-input-error' : ''}`} value={password} onChange={(event) => { setPassword(event.target.value); if (errors.password) {setErrors({ ...errors, password: '' });} }} autoComplete="new-password" /><button type="button" className="password-toggle" onClick={() => setShowPassword(!showPassword)} aria-label={showPassword ? 'Hide password' : 'Show password'}>{showPassword ? <EyeOff size={18} strokeWidth={2.5} /> : <Eye size={18} strokeWidth={2.5} />}</button></div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 16px', marginTop: '8px' }}>
+                  {[
+                    { label: '8+ characters', satisfied: password.length >= 8 },
+                    { label: 'Uppercase (A-Z)', satisfied: /[A-Z]/.test(password) },
+                    { label: 'Number (0-9)', satisfied: /[0-9]/.test(password) },
+                  ].map(({ label, satisfied }) => (
+                    <span key={label} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: satisfied ? 'inherit' : '#888', fontWeight: satisfied ? 700 : 400 }}>
+                      <span aria-hidden="true">{satisfied ? '✓' : '✗'}</span>{label}
+                    </span>
+                  ))}
+                </div>
+                {errors.password && <p className="error-message auth-field-error">{errors.password}</p>}
+              </div>
+              <div className="field auth-field"><label className="field-label auth-field-label" htmlFor="register-confirm-password">Confirm Password</label><div className="input-wrapper auth-input-wrapper"><input id="register-confirm-password" type={showConfirmPassword ? 'text' : 'password'} placeholder="Confirm Password" className={`field-input auth-field-input ${errors.confirmPassword ? 'auth-field-input-error' : ''}`} value={confirmPassword} onChange={(event) => { setConfirmPassword(event.target.value); if (errors.confirmPassword) {setErrors({ ...errors, confirmPassword: '' });} }} autoComplete="new-password" /><button type="button" className="password-toggle" onClick={() => setShowConfirmPassword(!showConfirmPassword)} aria-label={showConfirmPassword ? 'Hide password' : 'Show password'}>{showConfirmPassword ? <EyeOff size={18} strokeWidth={2.5} /> : <Eye size={18} strokeWidth={2.5} />}</button></div>{errors.confirmPassword && <p className="error-message auth-field-error">{errors.confirmPassword}</p>}</div>
               <button type="submit" className="btn-signin auth-btn-signin" disabled={isSubmitting}>{isSubmitting ? 'Creating account...' : 'Create Account'}</button>
             </form>
           )}

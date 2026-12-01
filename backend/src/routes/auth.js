@@ -4,49 +4,94 @@ const User = require('../models/User');
 const {
   requireAuth,
   generateToken,
-  hashPassword,
-  verifyPassword,
 } = require('../middleware/authMiddleware');
 const { config } = require('../config/env');
 const { createLogger } = require('../config/logger');
 
 const logger = createLogger('auth');
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PASSWORD_MIN_LENGTH = 8;
+
 const serializeUser = (user) => ({
   id: user._id.toString(),
   name: user.name,
   email: user.email,
+  username: user.username || null,
   authProvider: user.authProvider,
   hasPassword: Boolean(user.passwordHash),
 });
 
+const validateRegisterBody = (body) => {
+  const { name, email, password, username } = body;
+
+  if (!name || typeof name !== 'string' || !name.trim()) {
+    return { valid: false, message: 'Full name is required' };
+  }
+  if (!email || typeof email !== 'string' || !email.trim()) {
+    return { valid: false, message: 'Email is required' };
+  }
+  if (!EMAIL_REGEX.test(email.trim())) {
+    return { valid: false, message: 'Invalid email address' };
+  }
+  if (!password || typeof password !== 'string') {
+    return { valid: false, message: 'Password is required' };
+  }
+  const pwResult = User.validatePassword(password);
+  if (!pwResult.valid) {
+    return { valid: false, message: pwResult.message };
+  }
+  const unResult = User.validateUsername(username);
+  if (!unResult.valid) {
+    return { valid: false, message: unResult.message };
+  }
+
+  return { valid: true, name: name.trim(), email: email.trim().toLowerCase(), password, username: unResult.username };
+};
+
+const validateLoginBody = (body) => {
+  const { password } = body;
+  const identifier = [body.identifier, body.email, body.username]
+    .find((value) => typeof value === 'string' && value.trim());
+
+  if (!identifier) {
+    return { valid: false, message: 'Identifier is required' };
+  }
+  if (typeof password !== 'string' || !password.trim()) {
+    return { valid: false, message: 'Password is required' };
+  }
+
+  return { valid: true, identifier: identifier.trim(), password };
+};
+
 // POST /api/auth/register
 router.post('/register', async (req, res) => {
   try {
-    const { name, email, password } = req.body;
-
-    if (!name || typeof name !== 'string' || !name.trim()) {
-      return res.status(400).json({ error: 'Name is required' });
-    }
-    if (!email || typeof email !== 'string' || !email.trim()) {
-      return res.status(400).json({ error: 'Email is required' });
-    }
-    if (!password || typeof password !== 'string' || password.length < 6) {
-      return res.status(400).json({ error: 'Password must be at least 6 characters' });
+    const validation = validateRegisterBody(req.body);
+    if (!validation.valid) {
+      return res.status(400).json({ error: validation.message });
     }
 
-    const normalizedEmail = email.trim().toLowerCase();
+    const { name, email, password, username } = validation;
 
-    const existing = await User.findOne({ email: normalizedEmail }).lean();
-    if (existing) {
+    const existingByEmail = await User.findOne({ email }).lean();
+    if (existingByEmail) {
       return res.status(409).json({ error: 'Email already registered' });
     }
 
-    const passwordHash = hashPassword(password);
+    if (username) {
+      const existingByUsername = await User.findOne({ username }).lean();
+      if (existingByUsername) {
+        return res.status(409).json({ error: 'Username already taken' });
+      }
+    }
+
+    const passwordHash = User.hashPassword(password);
 
     const user = new User({
-      name: name.trim(),
-      email: normalizedEmail,
+      name,
+      email,
+      username: username || undefined,
       passwordHash,
       authProvider: 'local',
     });
@@ -62,7 +107,8 @@ router.post('/register', async (req, res) => {
   } catch (error) {
     logger.error(`Register error: ${error.message}`);
     if (error.code === 11000) {
-      return res.status(409).json({ error: 'Email already registered' });
+      const field = error.keyValue && error.keyValue.email ? 'email' : 'username';
+      return res.status(409).json({ error: `${field.charAt(0).toUpperCase() + field.slice(1)} already registered` });
     }
     return res.status(500).json({ error: error.message || 'Registration failed' });
   }
@@ -71,28 +117,43 @@ router.post('/register', async (req, res) => {
 // POST /api/auth/login
 router.post('/login', async (req, res) => {
   try {
-    const { email, password } = req.body;
-
-    if (!email || typeof email !== 'string' || !email.trim()) {
-      return res.status(400).json({ error: 'Email is required' });
-    }
-    if (!password || typeof password !== 'string') {
-      return res.status(400).json({ error: 'Password is required' });
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const validation = validateLoginBody(body);
+    if (!validation.valid) {
+      return res.status(400).json({ error: validation.message });
     }
 
-    const normalizedEmail = email.trim().toLowerCase();
+    const { identifier, password } = validation;
+    const trimmed = identifier.trim();
 
-    const user = await User.findOne({ email: normalizedEmail }).lean();
+    const normalized = trimmed.toLowerCase();
+    let user = await User.findOne({ email: normalized }).lean();
+    if (!user) user = await User.findOne({ username: normalized }).lean();
+    if (!user) {
+      const escapedName = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const matchingNames = await User.find({ name: new RegExp(`^${escapedName}$`, 'i') }).limit(2).lean();
+      if (matchingNames.length === 1) [user] = matchingNames;
+    }
+
     if (!user) {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
-    if (!user.passwordHash) {
+    if (user.authProvider === 'google' && !user.passwordHash) {
       return res.status(401).json({
         error: 'This account uses Google sign-in and does not have a password. Continue with Google.',
+        googleSignIn: true,
       });
     }
-    if (!verifyPassword(password, user.passwordHash)) {
+
+    if (!user.passwordHash) {
+      return res.status(401).json({
+        error: 'This account does not have a local password. Continue with Google sign-in.',
+        googleSignIn: true,
+      });
+    }
+
+    if (!User.verifyPassword(password, user.passwordHash)) {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
@@ -214,19 +275,19 @@ router.put('/profile', requireAuth, async (req, res) => {
       if (!currentPassword || typeof currentPassword !== 'string') {
         return res.status(400).json({ error: 'Current password is required to change password' });
       }
-      if (typeof newPassword !== 'string' || newPassword.length < 6) {
-        return res.status(400).json({ error: 'New password must be at least 6 characters' });
+      if (typeof newPassword !== 'string' || newPassword.length < PASSWORD_MIN_LENGTH) {
+        return res.status(400).json({ error: `New password must be at least ${PASSWORD_MIN_LENGTH} characters` });
       }
 
       const user = await User.findById(req.user.id).lean();
       if (!user || !user.passwordHash) {
         return res.status(400).json({ error: 'No local password set for this account' });
       }
-      const valid = verifyPassword(currentPassword, user.passwordHash);
+      const valid = User.verifyPassword(currentPassword, user.passwordHash);
       if (!valid) {
         return res.status(401).json({ error: 'Current password is incorrect' });
       }
-      updates.passwordHash = hashPassword(newPassword);
+      updates.passwordHash = User.hashPassword(newPassword);
     }
 
     const updated = await User.findByIdAndUpdate(req.user.id, updates, {

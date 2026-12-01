@@ -140,6 +140,12 @@
   font-variant-numeric: tabular-nums;
 }
 
+.active-schedules-th-http-code,
+.active-schedules-http-code {
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
 .active-schedules-name {
   font-weight: 600;
   color: var(--ink);
@@ -173,8 +179,15 @@
 
 .active-schedules-th-actions,
 .active-schedules-td-actions {
-  text-align: center;
+  text-align: left;
   white-space: nowrap;
+}
+
+.active-schedules-td-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
 }
 
 .active-schedules-icon-btn {
@@ -196,6 +209,10 @@
 .active-schedules-icon-btn:hover {
   background: #F1F3F5;
   color: var(--ink);
+}
+
+.active-schedules-td-actions .active-schedules-icon-btn {
+  margin: 0;
 }
 
 .active-schedules-empty-state {

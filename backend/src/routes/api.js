@@ -6,7 +6,7 @@ const EmailLog = require('../models/EmailLog');
 const Target = require('../models/Target');
 const { isDbConnected } = require('../config/mongoose');
 const { config } = require('../config/env');
-const { triggerManualScan, isRunning } = require('../services/scheduler');
+const { triggerManualScan, triggerTargetScan, isRunning } = require('../services/scheduler');
 const { validateTargetUrl } = require('../services/csvService');
 const { createLogger } = require('../config/logger');
 const { sendConfirmation } = require('../services/emailService');
@@ -68,7 +68,9 @@ router.get('/health', (req, res) => {
 
 router.get('/api/targets', requireAuth, async (req, res) => {
   try {
-    const targets = await Target.find().sort({ createdAt: -1 }).lean();
+    const targets = await Target.find({ userId: req.user.id })
+      .sort({ createdAt: -1 })
+      .lean();
     res.json({ count: targets.length, targets });
   } catch (error) {
     sendError(res, 500, error.message);
@@ -80,7 +82,10 @@ router.get('/api/targets/:id', requireAuth, async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return sendError(res, 400, 'Invalid target ID');
     }
-    const target = await Target.findById(req.params.id).lean();
+    const target = await Target.findOne({
+      _id: req.params.id,
+      userId: req.user.id,
+    }).lean();
     if (!target) {
       return sendError(res, 404, 'Target not found');
     }
@@ -127,13 +132,13 @@ router.post('/api/targets', requireAuth, async (req, res) => {
           ? expectedStatusCode
           : 200,
       active: active !== undefined ? active : true,
+      userId: req.user.id,
     });
 
     await target.save();
 
-    // Non-blocking initial scan so the new target shows live status
-    // immediately on Live Monitor instead of "Not scanned yet".
-    triggerManualScan(config).catch((scanErr) => {
+    // Non-blocking initial check for this target, bypassing the full CSV scan.
+    triggerTargetScan(config, target._id.toString()).catch((scanErr) => {
       logger.error(`Initial scan failed for ${target.url}: ${scanErr.message}`);
     });
 
@@ -212,10 +217,11 @@ router.put('/api/targets/:id', requireAuth, async (req, res) => {
     if (expectedStatusCode !== undefined) update.expectedStatusCode = expectedStatusCode;
     if (active !== undefined) update.active = active;
 
-    const target = await Target.findByIdAndUpdate(req.params.id, update, {
-      new: true,
-      runValidators: true,
-    }).lean();
+    const target = await Target.findOneAndUpdate(
+      { _id: req.params.id, userId: req.user.id },
+      update,
+      { new: true, runValidators: true }
+    ).lean();
     if (!target) {
       return sendError(res, 404, 'Target not found');
     }
@@ -231,7 +237,10 @@ router.delete('/api/targets/:id', requireAuth, async (req, res) => {
       return sendError(res, 400, 'Invalid target ID');
     }
 
-    const target = await Target.findByIdAndDelete(req.params.id);
+    const target = await Target.findOneAndDelete({
+      _id: req.params.id,
+      userId: req.user.id,
+    });
     if (!target) {
       return sendError(res, 404, 'Target not found');
     }
@@ -248,6 +257,7 @@ router.get('/api/results', requireAuth, async (req, res) => {
     const limit = clampLimit(req.query.limit);
     const skip = Math.max(0, parseInt(req.query.skip, 10) || 0);
     const filter = {
+      userId: req.user.id,
       ...(url ? { url } : {}),
       ...(status ? { status } : {}),
     };
@@ -285,9 +295,11 @@ router.get('/api/history', requireAuth, async (req, res) => {
       : null;
     const pipeline = [
       ...(scanMatch ? [{ $match: scanMatch }] : []),
+      ...(req.user.id ? [{ $match: { userId: req.user.id } }] : []),
       { $project: { _id: { $toString: '$_id' }, recordType: { $literal: 'scan' }, timestamp: 1, url: 1, name: 1, status: 1, statusCode: 1, responseTimeMs: 1, error: 1, errorMessage: '$error', consecutiveFailures: 1, eventType: { $literal: null }, emailStatus: { $literal: null }, alertType: { $literal: null }, recipientCount: { $literal: null } } },
       { $unionWith: { coll: EmailLog.collection.name, pipeline: [
         ...(emailMatch ? [{ $match: emailMatch }] : []),
+        ...(req.user.id ? [{ $match: { userId: req.user.id } }] : []),
         { $project: { _id: { $toString: '$_id' }, recordType: { $literal: 'email' }, timestamp: 1, url: '$targetUrl', name: '$targetName', status: '$status', statusCode: { $literal: null }, responseTimeMs: { $literal: null }, error: 1, errorMessage: '$error', consecutiveFailures: { $literal: null }, eventType: 1, emailStatus: '$status', alertType: 1, recipientCount: 1 } },
       ] } },
       { $sort: { timestamp: -1, _id: -1 } },
@@ -310,13 +322,13 @@ router.delete('/api/results/down', requireAuth, async (req, res) => {
       const session = await mongoose.startSession();
       try {
         await session.withTransaction(async () => {
-          const downResults = await ScanResult.find({ status: 'down' })
+          const downResults = await ScanResult.find({ status: 'down', userId: req.user.id })
             .select('_id')
             .session(session)
             .lean();
           const ids = downResults.map((result) => result._id);
-          if (ids.length) await EmailLog.deleteMany({ scanResultId: { $in: ids } }, { session });
-          const deletion = await ScanResult.deleteMany({ status: 'down' }, { session });
+          if (ids.length) await EmailLog.deleteMany({ scanResultId: { $in: ids }, userId: req.user.id }, { session });
+          const deletion = await ScanResult.deleteMany({ status: 'down', userId: req.user.id }, { session });
           deletedCount = deletion.deletedCount || 0;
         });
       } finally {
@@ -326,10 +338,10 @@ router.delete('/api/results/down', requireAuth, async (req, res) => {
       // Fall back to non-transactional deletion when transactions are unsupported (e.g. standalone MongoDB).
       logger.warn(`Transactional down-logs clear failed, falling back to non-transactional delete: ${txError.message}`);
       try {
-        const downResults = await ScanResult.find({ status: 'down' }).select('_id').lean();
+        const downResults = await ScanResult.find({ status: 'down', userId: req.user.id }).select('_id').lean();
         const ids = downResults.map((result) => result._id);
-        if (ids.length) await EmailLog.deleteMany({ scanResultId: { $in: ids } });
-        const deletion = await ScanResult.deleteMany({ status: 'down' });
+        if (ids.length) await EmailLog.deleteMany({ scanResultId: { $in: ids }, userId: req.user.id });
+        const deletion = await ScanResult.deleteMany({ status: 'down', userId: req.user.id });
         deletedCount = deletion.deletedCount || 0;
       } catch (fallbackError) {
         return sendError(res, 500, fallbackError.message || 'Failed to clear down logs from the database.');
@@ -350,15 +362,15 @@ router.delete('/api/results/:id', requireAuth, async (req, res) => {
       const session = await mongoose.startSession();
       try {
         await session.withTransaction(async () => {
-          const result = await ScanResult.findOne({ _id: req.params.id, status: 'down' })
+          const result = await ScanResult.findOne({ _id: req.params.id, status: 'down', userId: req.user.id })
             .session(session)
             .lean();
           if (!result) {
             notFound = true;
             return;
           }
-          await EmailLog.deleteMany({ scanResultId: result._id }, { session });
-          await ScanResult.deleteOne({ _id: result._id, status: 'down' }, { session });
+          await EmailLog.deleteMany({ scanResultId: result._id, userId: req.user.id }, { session });
+          await ScanResult.deleteOne({ _id: result._id, status: 'down', userId: req.user.id }, { session });
         });
       } finally {
         await session.endSession();
@@ -367,12 +379,12 @@ router.delete('/api/results/:id', requireAuth, async (req, res) => {
       // Fall back to non-transactional deletion when transactions are unsupported (e.g. standalone MongoDB).
       logger.warn(`Transactional down-log delete failed, falling back to non-transactional delete: ${txError.message}`);
       try {
-        const result = await ScanResult.findOne({ _id: req.params.id, status: 'down' }).lean();
+        const result = await ScanResult.findOne({ _id: req.params.id, status: 'down', userId: req.user.id }).lean();
         if (!result) {
           notFound = true;
         } else {
-          await EmailLog.deleteMany({ scanResultId: result._id });
-          await ScanResult.deleteOne({ _id: result._id, status: 'down' });
+          await EmailLog.deleteMany({ scanResultId: result._id, userId: req.user.id });
+          await ScanResult.deleteOne({ _id: result._id, status: 'down', userId: req.user.id });
         }
       } catch (fallbackError) {
         return sendError(res, 500, fallbackError.message || 'Failed to delete down log from the database.');
@@ -387,7 +399,7 @@ router.delete('/api/results/:id', requireAuth, async (req, res) => {
 
 router.get('/api/results/latest', requireAuth, async (req, res) => {
   try {
-    const results = await ScanResult.getLatestPerUrl();
+    const results = await ScanResult.getLatestPerUrl(req.user.id);
     res.json({ count: results.length, results });
   } catch (error) {
     sendError(res, 500, error.message);

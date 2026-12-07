@@ -7,7 +7,7 @@ const Target = require('../models/Target');
 const AlertConfig = require('../models/AlertConfig');
 const { isDbConnected } = require('../config/mongoose');
 const { config } = require('../config/env');
-const { triggerManualScan, triggerTargetScan, isRunning } = require('../services/scheduler');
+const { triggerManualScan, triggerTargetScan, clearTargetRuntimeState, isRunning } = require('../services/scheduler');
 const { validateTargetUrl } = require('../services/csvService');
 const { createLogger } = require('../config/logger');
 const { sendConfirmation, sendConfiguredNotification } = require('../services/emailService');
@@ -282,15 +282,43 @@ router.delete('/api/targets/:id', requireAuth, async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return sendError(res, 400, 'Invalid target ID');
     }
+    if (!isDbConnected()) {
+      return sendError(res, 503, 'Database is unavailable; target and history were not deleted.');
+    }
+    if (!req.user || !mongoose.Types.ObjectId.isValid(req.user.id)) {
+      return sendError(res, 400, 'Invalid user ID');
+    }
 
-    const target = await Target.findOneAndDelete({
+    const userObjectId = new mongoose.Types.ObjectId(req.user.id);
+    const deletedTarget = await Target.findOneAndDelete({
       _id: req.params.id,
-      userId: req.user.id,
+      userId: userObjectId,
     });
-    if (!target) {
+    if (!deletedTarget) {
       return sendError(res, 404, 'Target not found');
     }
-    res.json({ message: 'Target deleted', target });
+
+    const scanFilter = { userId: userObjectId, url: deletedTarget.url };
+    const matchingScans = await ScanResult.find(scanFilter).select('_id').lean();
+    const matchingScanIds = matchingScans.map((scan) => scan._id);
+    const scanDeleteResult = await ScanResult.deleteMany(scanFilter);
+    const emailDeleteResult = await EmailLog.deleteMany({
+      userId: userObjectId,
+      $or: [
+        { targetUrl: deletedTarget.url },
+        ...(matchingScanIds.length ? [{ scanResultId: { $in: matchingScanIds } }] : []),
+      ],
+    });
+
+    clearTargetRuntimeState({ id: deletedTarget._id, url: deletedTarget.url });
+    res.json({
+      message: 'Target and associated history deleted',
+      target: deletedTarget,
+      deletedCounts: {
+        scanResults: scanDeleteResult.deletedCount || 0,
+        emailLogs: emailDeleteResult.deletedCount || 0,
+      },
+    });
   } catch (error) {
     sendError(res, 500, error.message);
   }

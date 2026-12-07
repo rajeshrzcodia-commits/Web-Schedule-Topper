@@ -88,6 +88,9 @@ export default function ActiveSchedules() {
     try {
       await deleteTarget(id);
       setSchedules((prev) => prev.filter((s) => s._id !== id));
+      setAvailableSchedules?.((current) =>
+        (current || []).filter((schedule) => schedule._id !== id)
+      );
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message || 'Failed to delete schedule.');

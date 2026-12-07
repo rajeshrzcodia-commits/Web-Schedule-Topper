@@ -64,6 +64,16 @@ const isTargetDue = (target, now) => {
 const ALERT_THRESHOLD_COOLDOWN_MS = 15 * 60 * 1000;
 const thresholdAlertTimestamps = new Map();
 
+const clearTargetRuntimeState = ({ id, url } = {}) => {
+  if (url) {
+    stateCache.delete(url);
+    thresholdAlertTimestamps.delete(url);
+  }
+  if (id != null) {
+    pendingTargetScans.delete(String(id));
+  }
+};
+
 const pickNewer = (a, b) => {
   if (!a) return b;
   if (!b) return a;
@@ -467,6 +477,7 @@ module.exports = {
   stopScheduler,
   triggerManualScan,
   triggerTargetScan,
+  clearTargetRuntimeState,
   runScanCycle,
   determineAlertType,
   computeConsecutiveFailures,

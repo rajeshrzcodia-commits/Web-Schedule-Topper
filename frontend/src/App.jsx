@@ -5,7 +5,6 @@ import NewCheck from './pages/NewCheck';
 import LiveMonitor from './pages/LiveMonitor';
 import EditProfile from './pages/EditProfile';
 import ActiveSchedules from './pages/ActiveSchedules';
-import DownAlerts from './pages/DownAlerts';
 import History from './pages/History';
 import AlertConfig from './pages/AlertConfig';
 import ProtectedRoute from './components/ProtectedRoute';
@@ -42,7 +41,6 @@ export default function App() {
             <Route path="live-monitor" element={<LiveMonitor />} />
             <Route path="edit-profile" element={<EditProfile />} />
             <Route path="active-schedules" element={<ActiveSchedules />} />
-            <Route path="down-alerts-logs" element={<DownAlerts />} />
             <Route path="history" element={<History />} />
             <Route path="alert-config" element={<AlertConfig />} />
             <Route path="*" element={<Navigate to="/dashboard" replace />} />

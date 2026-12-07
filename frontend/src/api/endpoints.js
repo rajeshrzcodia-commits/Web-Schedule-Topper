@@ -27,6 +27,9 @@ export const fetchReadiness = () => apiClient.get('/health');
 
 /** List distinct monitored URLs. */
 export const fetchTargets = () => apiClient.get('/api/targets');
+export const fetchAlertConfig = () => apiClient.get('/api/alert-config');
+export const saveAlertConfig = (payload) => apiClient.put('/api/alert-config', payload);
+export const testAlertConfig = (payload) => apiClient.post('/api/alert-config/test', payload);
 
 /** Create a new monitoring target/schedule. */
 export const createTarget = (payload) => apiClient.post('/api/targets', payload);
@@ -66,10 +69,6 @@ export const fetchHistory = (params = {}) => {
   const qs = query.toString() ? `?${query.toString()}` : '';
   return apiClient.get(`/api/history${qs}`);
 };
-
-/** Permanently delete down scan records and their linked email logs. */
-export const deleteDownResult = (id) => apiClient.delete(`/api/results/${id}`);
-export const clearDownResults = () => apiClient.delete('/api/results/down');
 
 /** Get the latest result per monitored URL. */
 export const fetchLatestResults = () => apiClient.get('/api/results/latest');

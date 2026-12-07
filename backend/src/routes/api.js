@@ -4,12 +4,13 @@ const mongoose = require('mongoose');
 const ScanResult = require('../models/ScanResult');
 const EmailLog = require('../models/EmailLog');
 const Target = require('../models/Target');
+const AlertConfig = require('../models/AlertConfig');
 const { isDbConnected } = require('../config/mongoose');
 const { config } = require('../config/env');
 const { triggerManualScan, triggerTargetScan, isRunning } = require('../services/scheduler');
 const { validateTargetUrl } = require('../services/csvService');
 const { createLogger } = require('../config/logger');
-const { sendConfirmation } = require('../services/emailService');
+const { sendConfirmation, sendConfiguredNotification } = require('../services/emailService');
 const { requireAuth } = require('../middleware/authMiddleware');
 
 const logger = createLogger('api');
@@ -17,6 +18,21 @@ const logger = createLogger('api');
 const MAX_RESULT_LIMIT = 1000;
 const DEFAULT_RESULT_LIMIT = 100;
 const CONFIRMATION_EMAIL_TIMEOUT_MS = 20000;
+const alertConfigDefaults = (email = '') => ({ applyTo: 'All Schedules', scheduleIds: [], emailEnabled: false, alertEmail: email, slackEnabled: false, slackWebhook: '', webhookEnabled: false, webhookUrl: '', notifyDown: false, notifyUp: false, failureThreshold: 3 });
+
+const validateAlertConfig = (body) => {
+  const fields = ['emailEnabled', 'slackEnabled', 'webhookEnabled', 'notifyDown', 'notifyUp'];
+  if (!['All Schedules', 'Selected Schedules'].includes(body.applyTo)) return 'Invalid schedule selection';
+  if (fields.some((field) => body[field] !== undefined && typeof body[field] !== 'boolean')) return 'Alert toggles must be boolean';
+  const threshold = Number(body.failureThreshold);
+  if (!Number.isInteger(threshold) || threshold < 1 || threshold > 100) return 'failureThreshold must be an integer from 1 to 100';
+  if (body.alertEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.alertEmail)) return 'alertEmail must be a valid email address';
+  for (const field of ['slackWebhook', 'webhookUrl']) {
+    if (body[field]) { try { if (!['http:', 'https:'].includes(new URL(body[field]).protocol)) return `${field} must be a valid URL`; } catch { return `${field} must be a valid URL`; } }
+  }
+  if (body.applyTo === 'Selected Schedules' && (!Array.isArray(body.scheduleIds) || body.scheduleIds.some((id) => !mongoose.Types.ObjectId.isValid(id)))) return 'Select valid schedules';
+  return null;
+};
 
 const sendError = (res, status, message) => {
   const errorMessage =
@@ -75,6 +91,36 @@ router.get('/api/targets', requireAuth, async (req, res) => {
   } catch (error) {
     sendError(res, 500, error.message);
   }
+});
+
+router.get('/api/alert-config', requireAuth, async (req, res) => {
+  try {
+    const saved = await AlertConfig.findOne({ userId: req.user.id }).lean();
+    res.json({ config: { ...alertConfigDefaults(req.user.email || ''), ...(saved || {}), alertEmail: (saved && saved.alertEmail) || req.user.email || '' } });
+  } catch (error) { sendError(res, 500, error.message); }
+});
+
+router.put('/api/alert-config', requireAuth, async (req, res) => {
+  try {
+    const error = validateAlertConfig(req.body || {});
+    if (error) return sendError(res, 400, error);
+    const scheduleIds = req.body.applyTo === 'Selected Schedules' ? req.body.scheduleIds : [];
+    const ownedCount = scheduleIds.length ? await Target.countDocuments({ _id: { $in: scheduleIds }, userId: req.user.id }) : 0;
+    if (ownedCount !== scheduleIds.length) return sendError(res, 400, 'One or more selected schedules are invalid');
+    const values = { ...alertConfigDefaults(req.user.email || ''), ...req.body, scheduleIds, failureThreshold: Number(req.body.failureThreshold), userId: req.user.id };
+    const saved = await AlertConfig.findOneAndUpdate({ userId: req.user.id }, values, { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }).lean();
+    res.json({ config: saved, message: 'Alert settings saved.' });
+  } catch (error) { sendError(res, 500, error.message); }
+});
+
+router.post('/api/alert-config/test', requireAuth, async (req, res) => {
+  try {
+    const error = validateAlertConfig(req.body || {});
+    if (error) return sendError(res, 400, error);
+    const settings = { ...alertConfigDefaults(req.user.email || ''), ...req.body, failureThreshold: Number(req.body.failureThreshold) };
+    const deliveries = await sendConfiguredNotification(settings, { name: 'Notification test', url: 'https://example.com', userId: req.user.id }, 'test');
+    res.json({ message: `Test notification sent via ${deliveries.join(', ')}.`, deliveries });
+  } catch (error) { sendError(res, 502, error.message); }
 });
 
 router.get('/api/targets/:id', requireAuth, async (req, res) => {
@@ -279,6 +325,8 @@ router.get('/api/results', requireAuth, async (req, res) => {
 router.get('/api/history', requireAuth, async (req, res) => {
   try {
     if (!isDbConnected()) return sendError(res, 503, 'Database is unavailable; history cannot be loaded.');
+    if (!mongoose.Types.ObjectId.isValid(req.user.id)) return sendError(res, 400, 'Invalid user ID');
+    const userObjectId = new mongoose.Types.ObjectId(req.user.id);
     try {
       await EmailLog.createCollection();
     } catch (collectionError) {
@@ -295,11 +343,11 @@ router.get('/api/history', requireAuth, async (req, res) => {
       : null;
     const pipeline = [
       ...(scanMatch ? [{ $match: scanMatch }] : []),
-      ...(req.user.id ? [{ $match: { userId: req.user.id } }] : []),
+      { $match: { userId: userObjectId } },
       { $project: { _id: { $toString: '$_id' }, recordType: { $literal: 'scan' }, timestamp: 1, url: 1, name: 1, status: 1, statusCode: 1, responseTimeMs: 1, error: 1, errorMessage: '$error', consecutiveFailures: 1, eventType: { $literal: null }, emailStatus: { $literal: null }, alertType: { $literal: null }, recipientCount: { $literal: null } } },
       { $unionWith: { coll: EmailLog.collection.name, pipeline: [
         ...(emailMatch ? [{ $match: emailMatch }] : []),
-        ...(req.user.id ? [{ $match: { userId: req.user.id } }] : []),
+        { $match: { userId: userObjectId } },
         { $project: { _id: { $toString: '$_id' }, recordType: { $literal: 'email' }, timestamp: 1, url: '$targetUrl', name: '$targetName', status: '$status', statusCode: { $literal: null }, responseTimeMs: { $literal: null }, error: 1, errorMessage: '$error', consecutiveFailures: { $literal: null }, eventType: 1, emailStatus: '$status', alertType: 1, recipientCount: 1 } },
       ] } },
       { $sort: { timestamp: -1, _id: -1 } },

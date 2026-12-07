@@ -2,11 +2,12 @@ const schedule = require('node-schedule');
 const ScanResult = require('../models/ScanResult');
 const EmailLog = require('../models/EmailLog');
 const Target = require('../models/Target');
+const AlertConfig = require('../models/AlertConfig');
 const { isDbConnected } = require('../config/mongoose');
 const { createLogger } = require('../config/logger');
 const { fetchTargetsFromCsv } = require('./csvService');
 const { checkTargets } = require('./uptimeService');
-const { sendAlert, recordEmailEvent } = require('./emailService');
+const { sendAlert, recordEmailEvent, sendConfiguredNotification } = require('./emailService');
 
 const logger = createLogger('scheduler');
 
@@ -208,12 +209,16 @@ const runScanCycle = async (config, options = {}) => {
 
     // --- Fetch active targets from the Target/Schedule database collection ---
     let dbTargets = [];
+    let alertConfigs = new Map();
     try {
       const targetFilter = { active: true };
       if (targetId) {
         targetFilter._id = targetId;
       }
       const activeTargets = await Target.find(targetFilter).lean();
+      const userIds = [...new Set(activeTargets.map((target) => String(target.userId || '')).filter(Boolean))];
+      const savedConfigs = userIds.length ? await AlertConfig.find({ userId: { $in: userIds } }).lean() : [];
+      alertConfigs = new Map(savedConfigs.map((item) => [String(item.userId), item]));
       dbTargets = activeTargets.map((t) => ({
         url: t.url,
         name: t.name || '',
@@ -223,6 +228,7 @@ const runScanCycle = async (config, options = {}) => {
         frequency: t.frequency || '',
         _id: t._id.toString(),
         userId: t.userId || null,
+        targetId: String(t._id),
       }));
       logger.info(`Fetched ${dbTargets.length} active target(s) from database.`);
     } catch (error) {
@@ -273,7 +279,7 @@ const runScanCycle = async (config, options = {}) => {
     });
     logger.info(`Completed ${results.length} uptime check(s).`);
 
-    const threshold = config.scan.consecutiveFailureThreshold;
+    const threshold = config.scan.consecutiveFailureThreshold || 3;
 
         for (const result of results) {
       try {
@@ -291,11 +297,13 @@ const runScanCycle = async (config, options = {}) => {
           timestamp: new Date(),
         });
 
+        const userAlertConfig = result.userId ? alertConfigs.get(String(result.userId)) : null;
+        const resultThreshold = userAlertConfig ? userAlertConfig.failureThreshold : threshold;
         const alertType = determineAlertType(
           result,
           previousResult,
           consecutiveFailures,
-          threshold
+          resultThreshold
         );
 
         let shouldSendAlert = true;
@@ -310,6 +318,18 @@ const runScanCycle = async (config, options = {}) => {
         }
 
         if (alertType && shouldSendAlert) {
+          if (userAlertConfig) {
+            const selected = userAlertConfig.applyTo !== 'Selected Schedules' || (userAlertConfig.scheduleIds || []).some((id) => String(id) === String(result.targetId));
+            const eventEnabled = alertType === 'recovered' ? userAlertConfig.notifyUp : userAlertConfig.notifyDown;
+            if (!selected || !eventEnabled) continue;
+            try {
+              await sendConfiguredNotification(userAlertConfig, result, alertType);
+            } catch (error) {
+              logger.error(`Configured notification failed for ${result.name || result.url}: ${error.message}`);
+              await recordEmailEvent({ target: result, eventType: 'alert', alertType, status: 'failed', error: error.message, scanResultId: persistedResult ? persistedResult._id : null });
+            }
+            continue;
+          }
           const targetAlertEmails = Array.isArray(result.alertEmails)
             ? result.alertEmails
             : result.alertEmail && result.alertEmail.trim()

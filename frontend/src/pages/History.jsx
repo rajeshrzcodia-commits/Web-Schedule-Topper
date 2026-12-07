@@ -16,6 +16,11 @@ export default function History() {
   const [error, setError] = useState(null);
   const [totalCount, setTotalCount] = useState(0);
   const historyRequestId = useRef(0);
+  const [activeTab, setActiveTab] = useState('all');
+  const [timeRange, setTimeRange] = useState('all');
+  const [customStart, setCustomStart] = useState('');
+  const [customEnd, setCustomEnd] = useState('');
+  const [customRangeError, setCustomRangeError] = useState(null);
 
   const location = useLocation();
 
@@ -31,6 +36,22 @@ export default function History() {
     setCurrentPage(1);
   }, [location.pathname]);
 
+  // Reset to page 1 whenever the time range or custom bounds change so the
+  // filtered view always starts at the first page.
+  useEffect(() => {
+    setCustomRangeError(null);
+    if (timeRange === 'custom' && customStart && customEnd) {
+      const startMs = new Date(customStart).getTime();
+      const endMs = new Date(customEnd).getTime();
+      if (Number.isNaN(startMs) || Number.isNaN(endMs)) {
+        setCustomRangeError(null);
+      } else if (startMs > endMs) {
+        setCustomRangeError('Start date/time must be before end date/time.');
+      }
+    }
+    setCurrentPage(1);
+  }, [timeRange, customStart, customEnd]);
+
   const loadHistory = async () => {
     const requestId = ++historyRequestId.current;
     setIsLoading(true);
@@ -42,17 +63,17 @@ export default function History() {
         search: localSearchQuery.trim(),
       });
       if (requestId !== historyRequestId.current) {return;}
-      const results = data.entries || [];
+      const results = Array.isArray(data && data.entries) ? data.entries : [];
       setHistory(
-        results.map((r) => ({
-          id: r._id,
-          scheduleName: r.name || r.url,
+        results.filter(Boolean).map((r, index) => ({
+          id: r._id || `${r.recordType || 'history'}-${index}`,
+          scheduleName: r.name || r.url || 'Unknown schedule',
           status: r.status,
-          timestamp: r.timestamp || '-',
+          timestamp: r.timestamp ? new Date(r.timestamp).toLocaleString() : '-',
+          timestampMs: r.timestamp ? new Date(r.timestamp).getTime() : null,
           errorMessage: r.errorMessage || r.error || '',
           error: r.errorMessage || r.error || '',
-          url: r.url,
-          statusCode: r.statusCode,
+          statusCode: r.statusCode ?? null,
           responseTimeMs: r.responseTimeMs,
           consecutiveFailures: r.consecutiveFailures,
           recordType: r.recordType,
@@ -62,7 +83,7 @@ export default function History() {
           recipientCount: r.recipientCount,
         }))
       );
-      setTotalCount(data.totalCount || 0);
+      setTotalCount(Number(data && data.totalCount) || 0);
     } catch (err) {
       if (requestId !== historyRequestId.current) {return;}
       if (err instanceof ApiError) {
@@ -72,7 +93,6 @@ export default function History() {
       }
       setHistory([]);
       setTotalCount(0);
-      console.error('Load history failed:', err);
     } finally {
       if (requestId === historyRequestId.current) {setIsLoading(false);}
     }
@@ -90,16 +110,6 @@ export default function History() {
     setOpenLog(null);
   };
 
-  // Resolves the error message for a log entry, checking the primary
-  // errorMessage field first, then common alternate property names, so the
-  // View Logs modal reliably displays an error whenever one exists.
-  const getErrorMessage = (log) => {
-    if (!log) {return '';}
-    if (log.errorMessage) {return log.errorMessage;}
-    if (log.error) {return log.error;}
-    return '';
-  };
-
   const handleCopy = (text) => {
     if (!navigator.clipboard?.writeText) {
       setError('Clipboard access is unavailable in this browser context.');
@@ -112,16 +122,16 @@ export default function History() {
 
   const formatLog = (log) => [
     `Record: ${log.recordType === 'email' ? 'Email event' : 'Scan result'}`,
-    `Schedule: ${log.scheduleName}`,
-    `URL: ${log.url || 'N/A'}`,
-    `Timestamp: ${log.timestamp}`,
-    `Status: ${log.recordType === 'email' ? `${log.eventType} ${log.emailStatus}` : log.status}`,
+    `Schedule: ${log.scheduleName ?? 'Unknown schedule'}`,
+
+    `Timestamp: ${log.timestamp ?? '-'}`,
+    `Status: ${log.recordType === 'email' ? `${log.eventType || ''} ${log.emailStatus || log.status || 'Unknown'}`.trim() : log.status || 'Unknown'}`,
     `HTTP status: ${log.statusCode ?? 'N/A'}`,
     `Response time: ${log.responseTimeMs == null ? 'N/A' : `${log.responseTimeMs} ms`}`,
     `Consecutive failures: ${log.consecutiveFailures ?? 'N/A'}`,
     `Alert type: ${log.alertType || 'N/A'}`,
     `Email recipient count: ${log.recipientCount ?? 'N/A'}`,
-    `Error message: ${getErrorMessage(log) || 'No error'}`,
+    `Error message: ${log.errorMessage ? log.errorMessage : 'None'}`,
   ].join('\n');
 
   const handlePrevPage = () => {
@@ -134,9 +144,67 @@ export default function History() {
 
   const totalPages = Math.ceil(totalCount / ITEMS_PER_PAGE) || 1;
 
+  // Effective time-range bounds in epoch ms. `null` means "no bound".
+  let rangeStartMs = null;
+  let rangeEndMs = null;
+  if (timeRange === '1h') {
+    rangeStartMs = Date.now() - 60 * 60 * 1000;
+    rangeEndMs = Date.now();
+  } else if (timeRange === '24h') {
+    rangeStartMs = Date.now() - 24 * 60 * 60 * 1000;
+    rangeEndMs = Date.now();
+  } else if (timeRange === '7d') {
+    rangeStartMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    rangeEndMs = Date.now();
+  } else if (timeRange === 'custom') {
+    rangeStartMs = customStart ? new Date(customStart).getTime() : null;
+    rangeEndMs = customEnd ? new Date(customEnd).getTime() : null;
+    if ((rangeStartMs != null && Number.isNaN(rangeStartMs)) ||
+        (rangeEndMs != null && Number.isNaN(rangeEndMs))) {
+      rangeStartMs = null;
+      rangeEndMs = null;
+    }
+  }
+
+  const searchQuery = (localSearchQuery || '').toLowerCase().trim();
+
+  const filteredHistory = history
+    .filter((h) => {
+      // Tab filter
+      if (activeTab === 'scan') { return h.recordType === 'scan'; }
+      if (activeTab === 'email') { return h.recordType === 'email'; }
+      return true;
+    })
+    .filter((h) => {
+      // Time range filter; unbounded views retain rows without timestamps.
+      const ts = h.timestampMs;
+      if (ts == null || Number.isNaN(ts)) {
+        return rangeStartMs == null && rangeEndMs == null;
+      }
+      if (rangeStartMs != null && ts < rangeStartMs) { return false; }
+      if (rangeEndMs != null && ts > rangeEndMs) { return false; }
+      return true;
+    })
+    .filter((h) => {
+      // Search filter across visible fields
+      if (!searchQuery) { return true; }
+      const fields = [
+        h.scheduleName, h.timestamp, h.status,
+        h.statusCode, h.responseTimeMs, h.consecutiveFailures,
+        h.eventType, h.emailStatus, h.alertType, h.recipientCount,
+        h.errorMessage, h.error, h.recordType
+      ];
+      return fields.some((val) => String(val ?? '').toLowerCase().includes(searchQuery));
+    });
+
   return (
     <div className="history-page">
-      <div className="history-controls">
+      {customRangeError && (
+        <p className="error-message" style={{ marginBottom: '10px', color: '#B91C1C', fontSize: '12px', padding: '0 12px' }}>
+          {customRangeError}
+        </p>
+      )}
+      <div className="history-toolbar">
         <div className="history-search-wrapper">
           <input
             type="text"
@@ -148,6 +216,37 @@ export default function History() {
               setCurrentPage(1);
             }}
           />
+        </div>
+        <div className="history-range-wrapper">
+          <select
+            className="history-range-select"
+            value={timeRange}
+            onChange={(e) => { setTimeRange(e.target.value); setCurrentPage(1); }}
+          >
+            <option value="all">All time</option>
+            <option value="24h">Last 24h</option>
+            <option value="7d">Last 7d</option>
+            <option value="1h">Last 1h</option>
+            <option value="custom">Custom</option>
+          </select>
+          {timeRange === 'custom' && (
+            <>
+              <label className="history-range-label">From</label>
+              <input
+                type="datetime-local"
+                className="history-range-input"
+                value={customStart}
+                onChange={(e) => { setCustomStart(e.target.value); setCurrentPage(1); }}
+              />
+              <label className="history-range-label">To</label>
+              <input
+                type="datetime-local"
+                className="history-range-input"
+                value={customEnd}
+                onChange={(e) => { setCustomEnd(e.target.value); setCurrentPage(1); }}
+              />
+            </>
+          )}
         </div>
         <button
           type="button"
@@ -174,88 +273,72 @@ export default function History() {
       {isLoading ? (
         <p style={{ textAlign: 'center', padding: '24px', color: '#6B7280', fontSize: '14px' }}>Loading history...</p>
       ) : (
-        <div className="history-table-wrap">
-          <table className="history-table">
-            <thead>
-              <tr>
-                <th>Schedule Name</th>
-                <th>Status</th>
-                <th>Time</th>
-                <th className="history-th-actions">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {history.map((h) => (
-                <tr key={h.id}>
-                  <td>
-                    <div className="history-schedule-name">{h.scheduleName}</div>
-                  </td>
-                  <td>
-                    <span
-                      className={`history-status history-status-${h.recordType === 'email' ? h.emailStatus : h.status}`}
-                    >
-                      {h.recordType === 'email' ? `${h.eventType} ${h.emailStatus}` : h.status || 'Unknown'}
-                    </span>
-                  </td>
-                  <td className="history-time">{h.timestamp}</td>
-                  <td className="history-td-actions">
-                    <button
-                      type="button"
-                      className="history-btn-view"
-                      title="View Logs"
-                      aria-label="View Logs"
-                      onClick={() => handleViewLogs(h)}
-                    >
-                      View Logs
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          {history.length === 0 ? (
-            <div className="history-empty-state">
-              <RotateCw size={30} strokeWidth={2} className="history-empty-icon" />
-              <p className="history-empty-text">
-                No history entries found. Run scheduled checks to begin logging history.
-              </p>
+          <>
+            <div className="history-tabs">
+              <button type="button" className={`history-tab ${activeTab === 'all' ? 'history-tab-active' : ''}`} onClick={() => {setActiveTab('all'); setCurrentPage(1);}}>All</button>
+              <button type="button" className={`history-tab ${activeTab === 'scan' ? 'history-tab-active' : ''}`} onClick={() => {setActiveTab('scan'); setCurrentPage(1);}}>Scan Logs</button>
+              <button type="button" className={`history-tab ${activeTab === 'email' ? 'history-tab-active' : ''}`} onClick={() => {setActiveTab('email'); setCurrentPage(1);}}>Email Logs</button>
             </div>
-          ) : (
-            <div className="history-pagination">
-              <span className="history-pagination-info">
-                Showing {totalCount ? ((currentPage - 1) * ITEMS_PER_PAGE) + 1 : 0} to{' '}
-                {Math.min(currentPage * ITEMS_PER_PAGE, totalCount)} of {totalCount} entries
-              </span>
-              <div className="history-pagination-nav">
-                <button
-                  type="button"
-                  className="history-pagination-btn"
-                  onClick={handlePrevPage}
-                  disabled={currentPage === 1}
-                  aria-label="Previous page"
-                >
-                  <ChevronLeft size={14} strokeWidth={2} />
-                </button>
-                <button
-                  type="button"
-                  className="history-pagination-btn"
-                  onClick={handleNextPage}
-                  disabled={currentPage === totalPages}
-                  aria-label="Next page"
-                >
-                  <ChevronRight size={14} strokeWidth={2} />
-                </button>
-              </div>
+            <div className="history-table-wrap">
+              {filteredHistory.length === 0 ? (
+                <div className="history-empty-state">
+                  <RotateCw size={30} strokeWidth={2} className="history-empty-icon" />
+                  <p className="history-empty-text">
+                    {filteredHistory.length === 0 && (searchQuery || timeRange !== 'all' || customStart || customEnd)
+                      ? 'No matching history logs found.'
+                      : activeTab === 'all'
+                      ? 'No history entries found. Run scheduled checks to begin logging history.'
+                      : activeTab === 'scan'
+                      ? 'No scan logs found.'
+                      : 'No email logs found.'}
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <table className="history-table">
+                    <thead>
+                      <tr>
+                        <th>Schedule Name</th><th>Timestamp</th>{activeTab === 'all' && <th>Event Type</th>}{activeTab === 'scan' && (<><th>HTTP Code</th><th>Response Time</th></>)} {activeTab === 'email' && (<><th>Alert Type</th><th>Email Recipient Count</th></>)} <th>Status</th>{activeTab === 'scan' && <th className="history-th-actions">Actions</th>}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredHistory.map((h) => {
+                        const isScan = h.recordType === 'scan';
+                        const isEmail = h.recordType === 'email';
+                        const statusText = isEmail ? `${h.eventType || ''} ${h.emailStatus || h.status || 'Unknown'}`.trim() || 'Unknown' : h.status || 'Unknown';
+                        const statusKey = isEmail ? (h.emailStatus || h.status || 'unknown').toLowerCase() : (h.status || 'unknown').toLowerCase();
+                        return (
+                          <tr key={h.id}>
+                            <td><div className="history-schedule-name">{h.scheduleName ?? 'Unknown schedule'}</div></td>
+                            <td className="history-time">{h.timestamp ?? '-'}</td>
+                            {activeTab === 'all' && (<td><span className="history-event-type">{isScan ? 'Scan' : 'Email'}</span></td>)}
+                            {activeTab === 'scan' && (<><td>{h.statusCode ?? 'N/A'}</td><td>{h.responseTimeMs == null ? 'N/A' : `${h.responseTimeMs} ms`}</td></>)}
+                            {activeTab === 'email' && (<><td>{h.alertType ?? 'N/A'}</td><td>{h.recipientCount ?? 'N/A'}</td></>)}
+                            <td><span className={`history-status history-status-${statusKey}`}>{statusText}</span></td>
+                            {activeTab === 'scan' && (<td className="history-td-actions"><button type="button" className="history-btn-view" title="View Log" aria-label="View Log" onClick={() => handleViewLogs(h)}>View Log</button></td>)}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                  <div className="history-pagination">
+                    <span className="history-pagination-info">Showing {totalCount ? ((currentPage - 1) * ITEMS_PER_PAGE) + 1 : 0} to {Math.min(currentPage * ITEMS_PER_PAGE, totalCount)} of {totalCount} entries</span>
+                    <div className="history-pagination-nav">
+                      <button type="button" className="history-pagination-btn" onClick={handlePrevPage} disabled={currentPage === 1} aria-label="Previous page"><ChevronLeft size={14} strokeWidth={2} /></button>
+                      <button type="button" className="history-pagination-btn" onClick={handleNextPage} disabled={currentPage === totalPages} aria-label="Next page"><ChevronRight size={14} strokeWidth={2} /></button>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
-          )}
-        </div>
+          </>
       )}
 
       {openLog && (
         <div className="history-modal-overlay" onClick={handleCloseModal}>
           <div className="history-modal" onClick={(e) => e.stopPropagation()}>
             <div className="history-modal-header">
-              <h2 className="history-modal-title">Complete Log</h2>
+              <h2 className="history-modal-title">Log Details</h2>
               <button
                 type="button"
                 className="history-modal-close"
@@ -267,36 +350,33 @@ export default function History() {
             </div>
             <div className="history-modal-body">
               <div className="history-modal-field">
-                <span className="history-modal-field-label">Schedule</span>
-                <span className="history-modal-field-value">{openLog.scheduleName}</span>
+                <span className="history-modal-field-label">Schedule Name</span>
+                <span className="history-modal-field-value">{openLog.scheduleName ?? 'Unknown schedule'}</span>
               </div>
               <div className="history-modal-field">
                 <span className="history-modal-field-label">Timestamp</span>
-                <span className="history-modal-field-value">{openLog.timestamp}</span>
+                <span className="history-modal-field-value">{openLog.timestamp ?? '-'}</span>
               </div>
               <div className="history-modal-field">
                 <span className="history-modal-field-label">Status</span>
-                <span className="history-modal-field-value">
-                  {openLog.recordType === 'email' ? `${openLog.eventType} ${openLog.emailStatus}` : openLog.status || 'Unknown'}
-                </span>
+                <span className="history-modal-field-value">{openLog.status ?? 'Unknown'}</span>
               </div>
-              {[
-                ['URL', openLog.url || 'N/A'],
-                ['HTTP Status Code', openLog.statusCode ?? 'N/A'],
-                ['Response Time', openLog.responseTimeMs == null ? 'N/A' : `${openLog.responseTimeMs} ms`],
-                ['Consecutive Failures', openLog.consecutiveFailures ?? 'N/A'],
-                ['Alert Type', openLog.alertType || 'N/A'],
-                ['Email Recipient Count', openLog.recipientCount ?? 'N/A'],
-              ].map(([label, value]) => (
-                <div className="history-modal-field" key={label}>
-                  <span className="history-modal-field-label">{label}</span>
-                  <span className="history-modal-field-value">{value}</span>
-                </div>
-              ))}
+              <div className="history-modal-field">
+                <span className="history-modal-field-label">HTTP Code</span>
+                <span className="history-modal-field-value">{openLog.statusCode ?? 'N/A'}</span>
+              </div>
+              <div className="history-modal-field">
+                <span className="history-modal-field-label">Response Time</span>
+                <span className="history-modal-field-value">{openLog.responseTimeMs == null ? 'N/A' : `${openLog.responseTimeMs} ms`}</span>
+              </div>
+              <div className="history-modal-field">
+                <span className="history-modal-field-label">Consecutive Failures</span>
+                <span className="history-modal-field-value">{openLog.consecutiveFailures ?? 'N/A'}</span>
+              </div>
               <div className="history-modal-field">
                 <span className="history-modal-field-label">Error Message</span>
-                <div className="history-modal-error-message">
-                  {getErrorMessage(openLog) || 'No error'}
+                <div className={`history-modal-error-message ${openLog.errorMessage ? 'history-modal-error-has' : 'history-modal-error-none'}`}>
+                  {openLog.errorMessage ? openLog.errorMessage : 'None'}
                 </div>
               </div>
             </div>

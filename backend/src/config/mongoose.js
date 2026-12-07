@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const { createLogger } = require('./logger');
+const { config } = require('./env');
 
 const logger = createLogger('mongoose');
 
@@ -16,6 +17,20 @@ const connectionOptions = {
   socketTimeoutMS: 45000,
   connectTimeoutMS: 25000,
   family: 4,
+};
+
+const syncRetentionIndexes = async () => {
+  const expireAfterSeconds = Math.max(1, config.scan.retentionDays || 30) * 86400;
+  for (const [collection, index] of [['scanresults', 'scan_result_ttl'], ['emaillogs', 'email_log_ttl']]) {
+    try {
+      const indexes = await mongoose.connection.db.collection(collection).indexes();
+      if (indexes.some((entry) => entry.name === index && entry.expireAfterSeconds !== expireAfterSeconds)) {
+        await mongoose.connection.db.command({ collMod: collection, index: { name: index, expireAfterSeconds } });
+      }
+    } catch (error) {
+      if (error.codeName !== 'NamespaceNotFound') logger.warn(`Could not update ${index} retention: ${error.message}`);
+    }
+  }
 };
 
 mongoose.connection.on('connected', () => {
@@ -38,6 +53,7 @@ mongoose.connection.on('reconnectFailed', () => {
 const attemptConnect = async (uri) => {
   try {
     await mongoose.connect(uri, connectionOptions);
+    await syncRetentionIndexes();
     logger.info(`Connected to MongoDB at ${mongoose.connection.name}`);
     return true;
   } catch (error) {

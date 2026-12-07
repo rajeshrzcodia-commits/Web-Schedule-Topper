@@ -2,6 +2,7 @@ const nodemailer = require('nodemailer');
 const { createLogger } = require('../config/logger');
 const EmailLog = require('../models/EmailLog');
 const { isDbConnected } = require('../config/mongoose');
+const { config } = require('../config/env');
 
 const logger = createLogger('email');
 
@@ -313,6 +314,27 @@ const sendConfirmation = async (smtpConfig, toEmail, target) => {
   }
 };
 
+const sendConfiguredNotification = async (settings, target, type = 'test') => {
+  const message = { type, target: target || { name: 'Notification test', url: 'https://example.com' }, result: { status: type === 'recovered' ? 'up' : 'down', url: (target && target.url) || 'https://example.com', statusCode: null, responseTimeMs: null, error: type === 'test' ? 'Test notification' : null }, consecutiveFailures: 0 };
+  const deliveries = [];
+  if (settings.emailEnabled) {
+    const to = (settings.alertEmail || config.smtp.to || '').trim();
+    if (to) {
+      await sendAlert({ ...config.smtp, to }, message);
+      deliveries.push('email');
+    }
+  }
+  const payload = JSON.stringify({ text: `Web Schedule Topper ${type}: ${message.target.name || message.target.url}` });
+  const postJson = async (url) => {
+    const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload, signal: AbortSignal.timeout(10000) });
+    if (!response.ok) throw new Error(`Notification endpoint returned HTTP ${response.status}`);
+  };
+  if (settings.slackEnabled && settings.slackWebhook) { await postJson(settings.slackWebhook); deliveries.push('Slack'); }
+  if (settings.webhookEnabled && settings.webhookUrl) { await postJson(settings.webhookUrl); deliveries.push('webhook'); }
+  if (!deliveries.length) throw new Error('No enabled notification channel is configured.');
+  return deliveries;
+};
+
 module.exports = {
   createTransporter,
   getTransporter,
@@ -321,4 +343,5 @@ module.exports = {
   escapeHtml,
   parseRecipients,
   recordEmailEvent,
+  sendConfiguredNotification,
 };

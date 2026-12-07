@@ -62,7 +62,7 @@ const config = {
     maxRetries: getNumber('MAX_RETRIES'),
     consecutiveFailureThreshold: getNumber('CONSECUTIVE_FAILURES_THRESHOLD'),
     concurrency: getNumber('SCAN_CONCURRENCY'),
-    retentionDays: getNumber('SCAN_RETENTION_DAYS'),
+    retentionDays: Math.max(1, getNumber('SCAN_RETENTION_DAYS') || 30),
   },
 
   smtp: {

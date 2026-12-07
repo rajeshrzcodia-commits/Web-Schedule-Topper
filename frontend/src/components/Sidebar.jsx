@@ -1,6 +1,6 @@
 import { useCallback } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Clock, Monitor, Activity, AlertCircle, History, Settings, LogOut } from 'lucide-react';
+import { Clock, Monitor, Activity, History, Settings, LogOut } from 'lucide-react';
 import logo from '../assets/mainlogo.png';
 import { useAuth } from '../context/AuthContext';
 import './Sidebar.css';
@@ -9,7 +9,6 @@ const MENU = [
   { key: 'new-check', label: 'New Check', Icon: Clock, route: '/dashboard' },
   { key: 'live-monitor', label: 'Live Monitor', Icon: Monitor, route: '/dashboard/live-monitor' },
   { key: 'active-schedules', label: 'Active Schedules', Icon: Activity, route: '/dashboard/active-schedules' },
-  { key: 'down-alerts-logs', label: 'Down Alerts & Logs', Icon: AlertCircle, route: '/dashboard/down-alerts-logs' },
   { key: 'history', label: 'History', Icon: History, route: '/dashboard/history' },
   { key: 'alert-config', label: 'Alert Config', Icon: Settings, route: '/dashboard/alert-config' },
 ];

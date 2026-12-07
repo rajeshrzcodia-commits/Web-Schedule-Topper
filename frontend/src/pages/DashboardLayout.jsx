@@ -12,8 +12,7 @@ const ROUTE_TITLES = {
   '/dashboard/live-monitor': { title: 'Live Monitor', subtitle: 'Real-time status of your scheduled checks.' },
   '/dashboard/edit-profile': { title: 'Edit Profile', subtitle: 'Update your account details.' },
   '/dashboard/active-schedules': { title: 'Active Schedules', subtitle: '' },
-  '/dashboard/down-alerts-logs': { title: 'Down Alerts & Logs', subtitle: '' },
-  '/dashboard/history': { title: 'History', subtitle: '' },
+  '/dashboard/history': { title: 'History', subtitle: 'Track your website scans and alert logs.' },
   '/dashboard/alert-config': { title: 'Alert Config', subtitle: '' },
 };
 
@@ -21,7 +20,6 @@ const MENU = [
   { key: 'new-check', label: 'New Check', route: '/dashboard' },
   { key: 'live-monitor', label: 'Live Monitor', route: '/dashboard/live-monitor' },
   { key: 'active-schedules', label: 'Active Schedules', route: '/dashboard/active-schedules' },
-  { key: 'down-alerts-logs', label: 'Down Alerts & Logs', route: '/dashboard/down-alerts-logs' },
   { key: 'history', label: 'History', route: '/dashboard/history' },
   { key: 'alert-config', label: 'Alert Config', route: '/dashboard/alert-config' },
 ];
@@ -91,7 +89,7 @@ export default function DashboardLayout() {
     if (observer && navRef.current) {
       observer.observe(navRef.current);
       const pill = navRef.current.querySelector('.dashboard-nav-pill');
-      if (pill) observer.observe(pill);
+      if (pill) { observer.observe(pill); }
     }
     window.addEventListener('resize', updateIndicator);
     return () => {

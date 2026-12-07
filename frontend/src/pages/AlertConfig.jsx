@@ -1,6 +1,7 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect } from 'react';
 import { useOutletContext } from 'react-router-dom';
 import { Mail, Slack, Link, AlertCircle, CheckCircle, Save, Phone } from 'lucide-react';
+import { fetchAlertConfig, fetchTargets, saveAlertConfig, testAlertConfig } from '../api/endpoints';
 import './AlertConfig.css';
 
 const DEFAULT_EMAIL = 'default_user@example.com';
@@ -11,6 +12,8 @@ export default function AlertConfig() {
   const [toast, setToast] = useState(null);
 
   const [applyTo, setApplyTo] = useState('All Schedules');
+  const [scheduleIds, setScheduleIds] = useState([]);
+  const [targets, setTargets] = useState([]);
   const [emailEnabled, setEmailEnabled] = useState(false);
   const [email, setEmail] = useState((user && user.email) || DEFAULT_EMAIL);
   const [slackEnabled, setSlackEnabled] = useState(false);
@@ -28,25 +31,35 @@ export default function AlertConfig() {
     setTimeout(() => setToast(null), 3000);
   }, []);
 
-  const handleTestNotifications = () => {
-    console.log('Test notifications triggered', {
-      applyTo, emailEnabled, email, slackEnabled, slackWebhook,
-      webhookEnabled, webhookUrl, notifyDown, notifyUp, failureThreshold,
+  useEffect(() => {
+    let active = true;
+    Promise.allSettled([fetchAlertConfig(), fetchTargets()]).then(([configResult, targetResult]) => {
+      if (!active) { return; }
+      if (targetResult.status === 'fulfilled') { setTargets(targetResult.value.targets || []); }
+      if (configResult.status === 'fulfilled') {
+        const saved = configResult.value.config || {};
+        setApplyTo(saved.applyTo || 'All Schedules'); setScheduleIds((saved.scheduleIds || []).map((id) => String(id._id || id)));
+        setEmailEnabled(Boolean(saved.emailEnabled)); setEmail(saved.alertEmail || (user && user.email) || DEFAULT_EMAIL);
+        setSlackEnabled(Boolean(saved.slackEnabled)); setSlackWebhook(saved.slackWebhook || '');
+        setWebhookEnabled(Boolean(saved.webhookEnabled)); setWebhookUrl(saved.webhookUrl || '');
+        setNotifyDown(Boolean(saved.notifyDown)); setNotifyUp(Boolean(saved.notifyUp));
+        setFailureThreshold(String(saved.failureThreshold || 3));
+      } else if (user && user.email) { setEmail(user.email); }
     });
-    setTestResult('Test notifications sent — check your configured channels.');
-    setTimeout(() => setTestResult(null), 4000);
-  };
+    return () => { active = false; };
+  }, [user]);
 
-  const handleSaveSettings = (e) => {
+  const payload = () => ({ applyTo, scheduleIds: applyTo === 'Selected Schedules' ? scheduleIds : [], emailEnabled, alertEmail: email.trim(), slackEnabled, slackWebhook: slackWebhook.trim(), webhookEnabled, webhookUrl: webhookUrl.trim(), notifyDown, notifyUp, failureThreshold: Number(failureThreshold) });
+  const handleTestNotifications = async () => {
+    setTestResult('Sending test notification...');
+    try { const result = await testAlertConfig(payload()); setTestResult(result.message || 'Test notification sent.'); }
+    catch (error) { setTestResult(error.message || 'Could not send test notification.'); }
+  };
+  const handleSaveSettings = async (e) => {
     e.preventDefault();
-    console.log('Alert configurations saved', {
-      applyTo, emailEnabled, email, slackEnabled, slackWebhook,
-      webhookEnabled, webhookUrl, notifyDown, notifyUp, failureThreshold,
-    });
-    showToast('success', 'Alert configurations saved successfully!');
-    setTestResult(null);
+    try { await saveAlertConfig(payload()); showToast('success', 'Alert configurations saved successfully!'); setTestResult(null); }
+    catch (error) { showToast('error', error.message || 'Could not save alert settings.'); }
   };
-
   const defaultEmail = (user && user.email) || DEFAULT_EMAIL;
   return (
     <div className="alertconfig-page">
@@ -63,6 +76,15 @@ export default function AlertConfig() {
               <option value="All Schedules">All Schedules</option>
               <option value="Selected Schedules">Selected Schedules</option>
             </select>
+            {applyTo === 'Selected Schedules' && (
+              <div className="alertconfig-card-body" role="group" aria-label="Select schedules">
+                {targets.map((target) => <label className="alertconfig-checkbox" key={target._id}>
+                  <input type="checkbox" checked={scheduleIds.includes(target._id)} onChange={(event) => setScheduleIds((current) => event.target.checked ? [...current, target._id] : current.filter((id) => id !== target._id))} />
+                  <span className="alertconfig-checkmark"></span>{target.name || target.url}
+                </label>)}
+                {targets.length === 0 && <p className="alertconfig-channel-hint">No schedules are available.</p>}
+              </div>
+            )}
           </div>
 
           <div className="alertconfig-cards-grid">

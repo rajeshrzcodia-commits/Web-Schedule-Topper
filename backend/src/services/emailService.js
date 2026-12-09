@@ -1,16 +1,32 @@
 const nodemailer = require('nodemailer');
+const { createHash } = require('node:crypto');
 const { createLogger } = require('../config/logger');
 const EmailLog = require('../models/EmailLog');
 const { isDbConnected } = require('../config/mongoose');
 const { config } = require('../config/env');
+const { postJsonSafely } = require('./webhookSecurity');
 
 const logger = createLogger('email');
+
+const notificationReceiptKey = (channel, destination) => {
+  const normalizedDestination = String(destination).trim();
+  return createHash('sha256')
+    .update(`${channel}:${channel === 'email' ? normalizedDestination.toLowerCase() : normalizedDestination}`)
+    .digest('hex');
+};
 
 let transporter = null;
 let transporterConfigHash = null;
 
 const recordEmailEvent = async ({ target, eventType, alertType = '', status, recipientCount = 0, error = null, scanResultId = null }) => {
-  if (!isDbConnected() || !target || !target.url) return;
+  if (!target || !target.url) {
+    logger.warn(`Could not persist ${eventType} email log: target details are missing.`);
+    return;
+  }
+  if (!isDbConnected()) {
+    logger.warn(`Could not persist ${eventType} email log for ${target.url}: MongoDB is unavailable.`);
+    return;
+  }
   try {
     await EmailLog.create({
       targetId: target._id || null,
@@ -58,11 +74,14 @@ const renderUrl = (url) => {
 
 const parseRecipients = (to) => {
   if (!to || typeof to !== 'string') return [];
-  return to
+  const entries = to
     .split(',')
     .map((entry) => entry.trim())
-    .filter(Boolean)
-    .filter((entry) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(entry));
+    .filter(Boolean);
+  const recipients = entries.filter((entry) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(entry));
+  const skippedCount = entries.length - recipients.length;
+  if (skippedCount) logger.warn(`Skipped ${skippedCount} invalid email recipient entr${skippedCount === 1 ? 'y' : 'ies'}.`);
+  return recipients;
 };
 
 const createTransporter = (smtpConfig) => {
@@ -137,7 +156,7 @@ const sendAlert = async (smtpConfig, alert) => {
       `Down alert email skipped for ${target.name || target.url}: no alertEmail configured.`
     );
     await recordEmailEvent({ target, eventType: 'alert', alertType: type, status: 'skipped', scanResultId: alert.scanResultId });
-    return;
+    return false;
   }
   if (!smtpConfig.from) {
     console.error(
@@ -145,6 +164,7 @@ const sendAlert = async (smtpConfig, alert) => {
     );
     const error = new Error('No alert sender configured. Set ALERT_FROM.');
     await recordEmailEvent({ target, eventType: 'alert', alertType: type, status: 'failed', recipientCount: recipients.length, error: error.message, scanResultId: alert.scanResultId });
+    error.emailEventRecorded = true;
     throw error;
   }
 
@@ -157,7 +177,7 @@ const sendAlert = async (smtpConfig, alert) => {
   const subjectMap = {
     down: `[ALERT] Target DOWN: ${target.name || target.url}`,
     threshold: `[ALERT] Failure threshold reached: ${target.name || target.url}`,
-    recovered: `[RECOVERED] Target back UP: ${target.name || target.url}`,
+    recovery: `[RECOVERED] Target back UP: ${target.name || target.url}`,
   };
 
       const subject = (
@@ -226,8 +246,10 @@ const sendAlert = async (smtpConfig, alert) => {
       `[email-debug] sendAlert SUCCESS | type=${type} | sent to ${recipients.length} recipient(s)`
     );
     logger.info(`Alert "${type}" sent to ${recipients.length} recipient(s).`);
+    return true;
   } catch (sendError) {
     await recordEmailEvent({ target, eventType: 'alert', alertType: type, status: 'failed', recipientCount: recipients.length, error: sendError.message, scanResultId: alert.scanResultId });
+    sendError.emailEventRecorded = true;
     console.error(
       `[email-debug] sendAlert FAILED | type=${type} | target=${target.name || target.url} | error=${sendError.message}`
     );
@@ -314,23 +336,39 @@ const sendConfirmation = async (smtpConfig, toEmail, target) => {
   }
 };
 
-const sendConfiguredNotification = async (settings, target, type = 'test') => {
-  const message = { type, target: target || { name: 'Notification test', url: 'https://example.com' }, result: { status: type === 'recovered' ? 'up' : 'down', url: (target && target.url) || 'https://example.com', statusCode: null, responseTimeMs: null, error: type === 'test' ? 'Test notification' : null }, consecutiveFailures: 0 };
+const sendConfiguredNotification = async (settings, target, type = 'test', options = {}) => {
+  const message = { type, target: target || { name: 'Notification test', url: 'https://example.com' }, result: { status: type === 'recovery' ? 'up' : 'down', url: (target && target.url) || 'https://example.com', statusCode: null, responseTimeMs: null, error: type === 'test' ? 'Test notification' : null }, consecutiveFailures: 0 };
   const deliveries = [];
   if (settings.emailEnabled) {
     const to = (settings.alertEmail || config.smtp.to || '').trim();
     if (to) {
-      await sendAlert({ ...config.smtp, to }, message);
-      deliveries.push('email');
+      if (options.hasDelivered?.('email', to)) {
+        deliveries.push('email');
+      } else if (await sendAlert({ ...config.smtp, to }, message)) {
+        deliveries.push('email');
+        options.onDelivered?.('email', to);
+      }
     }
   }
   const payload = JSON.stringify({ text: `Web Schedule Topper ${type}: ${message.target.name || message.target.url}` });
-  const postJson = async (url) => {
-    const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload, signal: AbortSignal.timeout(10000) });
-    if (!response.ok) throw new Error(`Notification endpoint returned HTTP ${response.status}`);
-  };
-  if (settings.slackEnabled && settings.slackWebhook) { await postJson(settings.slackWebhook); deliveries.push('Slack'); }
-  if (settings.webhookEnabled && settings.webhookUrl) { await postJson(settings.webhookUrl); deliveries.push('webhook'); }
+  if (settings.slackEnabled && settings.slackWebhook) {
+    if (options.hasDelivered?.('slack', settings.slackWebhook)) {
+      deliveries.push('Slack');
+    } else {
+      await postJsonSafely(settings.slackWebhook, payload, { field: 'slackWebhook', slack: true });
+      deliveries.push('Slack');
+      options.onDelivered?.('slack', settings.slackWebhook);
+    }
+  }
+  if (settings.webhookEnabled && settings.webhookUrl) {
+    if (options.hasDelivered?.('webhook', settings.webhookUrl)) {
+      deliveries.push('webhook');
+    } else {
+      await postJsonSafely(settings.webhookUrl, payload);
+      deliveries.push('webhook');
+      options.onDelivered?.('webhook', settings.webhookUrl);
+    }
+  }
   if (!deliveries.length) throw new Error('No enabled notification channel is configured.');
   return deliveries;
 };
@@ -344,4 +382,5 @@ module.exports = {
   parseRecipients,
   recordEmailEvent,
   sendConfiguredNotification,
+  notificationReceiptKey,
 };

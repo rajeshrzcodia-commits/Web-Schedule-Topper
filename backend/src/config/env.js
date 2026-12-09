@@ -26,6 +26,17 @@ const getNumber = (name) => {
   return value;
 };
 
+const getPositiveInteger = (name, fallback) => {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) {
+    console.warn(`[env] Warning: ${name} must be a positive integer; defaulting to ${fallback}.`);
+    return fallback;
+  }
+  return value;
+};
+
 const getBoolean = (name) => {
   const raw = process.env[name];
   if (!raw) {
@@ -60,7 +71,7 @@ const config = {
     intervalCron: getString('SCAN_INTERVAL_CRON'),
     timeoutMs: getNumber('SCAN_TIMEOUT_MS'),
     maxRetries: getNumber('MAX_RETRIES'),
-    consecutiveFailureThreshold: getNumber('CONSECUTIVE_FAILURES_THRESHOLD'),
+    consecutiveFailureThreshold: getPositiveInteger('CONSECUTIVE_FAILURES_THRESHOLD', 3),
     concurrency: getNumber('SCAN_CONCURRENCY'),
     retentionDays: Math.max(1, getNumber('SCAN_RETENTION_DAYS') || 30),
   },

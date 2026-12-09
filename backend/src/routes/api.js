@@ -11,6 +11,7 @@ const { triggerManualScan, triggerTargetScan, clearTargetRuntimeState, isRunning
 const { validateTargetUrl } = require('../services/csvService');
 const { createLogger } = require('../config/logger');
 const { sendConfirmation, sendConfiguredNotification } = require('../services/emailService');
+const { validateWebhookUrl } = require('../services/webhookSecurity');
 const { requireAuth } = require('../middleware/authMiddleware');
 
 const logger = createLogger('api');
@@ -26,9 +27,19 @@ const validateAlertConfig = (body) => {
   if (fields.some((field) => body[field] !== undefined && typeof body[field] !== 'boolean')) return 'Alert toggles must be boolean';
   const threshold = Number(body.failureThreshold);
   if (!Number.isInteger(threshold) || threshold < 1 || threshold > 100) return 'failureThreshold must be an integer from 1 to 100';
-  if (body.alertEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.alertEmail)) return 'alertEmail must be a valid email address';
+  if (body.alertEmail !== undefined && typeof body.alertEmail !== 'string') return 'alertEmail must be a string';
+  const alertEmail = typeof body.alertEmail === 'string' ? body.alertEmail.trim() : '';
+  if (body.emailEnabled === true && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(alertEmail)) return 'A valid alertEmail is required when email alerts are enabled';
+  if (alertEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(alertEmail)) return 'alertEmail must be a valid email address';
   for (const field of ['slackWebhook', 'webhookUrl']) {
-    if (body[field]) { try { if (!['http:', 'https:'].includes(new URL(body[field]).protocol)) return `${field} must be a valid URL`; } catch { return `${field} must be a valid URL`; } }
+    if (body[field] !== undefined && typeof body[field] !== 'string') return `${field} must be a string`;
+    const value = typeof body[field] === 'string' ? body[field].trim() : '';
+    if (field === 'slackWebhook' && body.slackEnabled === true && !value) return 'slackWebhook is required when Slack integration is enabled';
+    if (field === 'webhookUrl' && body.webhookEnabled === true && !value) return 'webhookUrl is required when webhooks are enabled';
+    if (value) {
+      const webhookError = validateWebhookUrl(value, { field, slack: field === 'slackWebhook' });
+      if (webhookError) return webhookError;
+    }
   }
   if (body.applyTo === 'Selected Schedules' && (!Array.isArray(body.scheduleIds) || body.scheduleIds.some((id) => !mongoose.Types.ObjectId.isValid(id)))) return 'Select valid schedules';
   return null;
@@ -107,10 +118,17 @@ router.put('/api/alert-config', requireAuth, async (req, res) => {
     const scheduleIds = req.body.applyTo === 'Selected Schedules' ? req.body.scheduleIds : [];
     const ownedCount = scheduleIds.length ? await Target.countDocuments({ _id: { $in: scheduleIds }, userId: req.user.id }) : 0;
     if (ownedCount !== scheduleIds.length) return sendError(res, 400, 'One or more selected schedules are invalid');
-    const values = { ...alertConfigDefaults(req.user.email || ''), ...req.body, scheduleIds, failureThreshold: Number(req.body.failureThreshold), userId: req.user.id };
+    const values = { ...alertConfigDefaults(req.user.email || ''), ...req.body, alertEmail: typeof req.body.alertEmail === 'string' ? req.body.alertEmail.trim() : req.user.email || '', slackWebhook: typeof req.body.slackWebhook === 'string' ? req.body.slackWebhook.trim() : '', scheduleIds, failureThreshold: Number(req.body.failureThreshold), userId: req.user.id };
     const saved = await AlertConfig.findOneAndUpdate({ userId: req.user.id }, values, { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }).lean();
     res.json({ config: saved, message: 'Alert settings saved.' });
-  } catch (error) { sendError(res, 500, error.message); }
+  } catch (error) {
+    if (error instanceof mongoose.Error.ValidationError || error instanceof mongoose.Error.CastError) {
+      logger.warn(`Rejected invalid alert configuration for user ${req.user.id}: ${error.message}`);
+      return sendError(res, 400, 'Invalid alert configuration. Check the submitted values and try again.');
+    }
+    logger.error(`Could not save alert configuration for user ${req.user.id}: ${error.message}`);
+    sendError(res, 500, 'Unable to save alert configuration. Please try again.');
+  }
 });
 
 router.post('/api/alert-config/test', requireAuth, async (req, res) => {
@@ -120,7 +138,10 @@ router.post('/api/alert-config/test', requireAuth, async (req, res) => {
     const settings = { ...alertConfigDefaults(req.user.email || ''), ...req.body, failureThreshold: Number(req.body.failureThreshold) };
     const deliveries = await sendConfiguredNotification(settings, { name: 'Notification test', url: 'https://example.com', userId: req.user.id }, 'test');
     res.json({ message: `Test notification sent via ${deliveries.join(', ')}.`, deliveries });
-  } catch (error) { sendError(res, 502, error.message); }
+  } catch (error) {
+    logger.warn(`Alert configuration test delivery failed for user ${req.user.id}: ${error.message}`);
+    sendError(res, 502, 'Test notification delivery failed. Check the alert configuration and try again.');
+  }
 });
 
 router.get('/api/targets/:id', requireAuth, async (req, res) => {
@@ -310,7 +331,17 @@ router.delete('/api/targets/:id', requireAuth, async (req, res) => {
       ],
     });
 
-    clearTargetRuntimeState({ id: deletedTarget._id, url: deletedTarget.url });
+    try {
+      const sharedTargetRemains = await Target.exists({ url: deletedTarget.url, userId: deletedTarget.userId });
+      if (!sharedTargetRemains) {
+        clearTargetRuntimeState({ id: deletedTarget._id, url: deletedTarget.url, userId: deletedTarget.userId });
+      } else {
+        clearTargetRuntimeState({ id: deletedTarget._id });
+      }
+    } catch (stateCleanupError) {
+      logger.warn(`Could not clean runtime state after deleting target ${deletedTarget._id}: ${stateCleanupError.message}`);
+      clearTargetRuntimeState({ id: deletedTarget._id });
+    }
     res.json({
       message: 'Target and associated history deleted',
       target: deletedTarget,

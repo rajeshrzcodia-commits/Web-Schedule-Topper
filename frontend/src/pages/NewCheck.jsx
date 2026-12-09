@@ -72,10 +72,10 @@ export default function NewCheck() {
       };
 
       const created = await createTarget(payload);
-      setConfirmationEmail(created.confirmationEmail || null);
+      const confirmation = created && typeof created === 'object' ? created.confirmationEmail : null;
+      setConfirmationEmail(confirmation || null);
       setSaveError(null);
       setLastTestResult(null);
-      console.log('Target created:', payload);
 
       // Poll initial scan status so the user understands why a scan entry
       // appears shortly after saving. The backend triggers triggerManualScan
@@ -88,16 +88,15 @@ export default function NewCheck() {
         setScanStatus('failed');
       }
 
-      if (!created.confirmationEmail || created.confirmationEmail.status === 'sent') {
+      if (!confirmation || confirmation.status === 'sent') {
         navigate('/dashboard/live-monitor');
       }
     } catch (error) {
       if (error instanceof ApiError) {
-        setSaveError(error.message || 'Failed to save target. Please try again.');
+        setSaveError(error?.message || 'Failed to save target. Please try again.');
       } else {
         setSaveError('An unexpected error occurred while saving.');
       }
-      console.error('Save target failed:', error);
     } finally {
       setIsSaving(false);
     }
@@ -124,7 +123,7 @@ export default function NewCheck() {
       await triggerScan();
       await pollScanStatus();
       const data = await fetchLatestResults();
-      const results = data.results || [];
+      const results = Array.isArray(data?.results) ? data.results.filter(Boolean) : [];
       const match = results.find((r) => r.url === siteUrl.trim());
 
       if (match) {
@@ -148,11 +147,10 @@ export default function NewCheck() {
       }
     } catch (error) {
       if (error instanceof ApiError) {
-        setTestError(error.message || 'Quick test failed. Please try again.');
+        setTestError(error?.message || 'Quick test failed. Please try again.');
       } else {
-        setTestError(error.message || 'Quick test failed. Please try again.');
+        setTestError(error?.message || 'Quick test failed. Please try again.');
       }
-      console.error('Quick test failed:', error);
     } finally {
       setIsTesting(false);
     }

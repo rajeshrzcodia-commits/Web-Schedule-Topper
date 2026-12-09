@@ -17,6 +17,7 @@ export default function ActiveSchedules() {
   const [error, setError] = useState(null);
 
   useEffect(() => {
+    let active = true;
     const loadTargets = async () => {
       setIsLoading(true);
       setError(null);
@@ -25,9 +26,13 @@ export default function ActiveSchedules() {
           fetchTargets(),
           fetchLatestResults(),
         ]);
-        const list = data.targets || [];
+        if (!active) {
+          return;
+        }
+        const list = Array.isArray(data?.targets) ? data.targets.filter((schedule) => schedule && schedule._id) : [];
         const resultByUrl = new Map(
-          (latestData.results || [])
+          (Array.isArray(latestData?.results) ? latestData.results : [])
+            .filter(Boolean)
             .filter((result) => result.url)
             .map((result) => [result.url, result])
         );
@@ -43,17 +48,22 @@ export default function ActiveSchedules() {
         // show matching schedule names/URLs in its dropdown.
         setAvailableSchedules?.(list);
       } catch (err) {
+        if (!active) {
+          return;
+        }
         if (err instanceof ApiError) {
           setError(err.message || 'Failed to load schedules.');
         } else {
           setError('An unexpected error occurred while loading schedules.');
         }
-        console.error('Load targets failed:', err);
       } finally {
-        setIsLoading(false);
+        if (active) {
+          setIsLoading(false);
+        }
       }
     };
     loadTargets();
+    return () => { active = false; };
   }, []);
 
   const filtered = schedules.filter((s) => {
@@ -97,7 +107,6 @@ export default function ActiveSchedules() {
       } else {
         setError('An unexpected error occurred while deleting.');
       }
-      console.error('Delete target failed:', err);
     }
   };
 
@@ -113,7 +122,6 @@ export default function ActiveSchedules() {
       } else {
         setError('An unexpected error occurred while updating.');
       }
-      console.error('Toggle target failed:', err);
     }
   };
 

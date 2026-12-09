@@ -15,6 +15,7 @@ services:
         required: false
     environment:
       - MONGODB_URI=mongodb://mongodb:27017/monitoring_db
+      - CONSECUTIVE_FAILURES_THRESHOLD=${CONSECUTIVE_FAILURES_THRESHOLD:-3}
     depends_on:
       mongodb:
         condition: service_healthy

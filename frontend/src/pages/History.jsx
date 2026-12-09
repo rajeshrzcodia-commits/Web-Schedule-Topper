@@ -25,7 +25,9 @@ export default function History() {
   const location = useLocation();
 
   useEffect(() => {
-    loadHistory();
+    let active = true;
+    loadHistory(() => active);
+    return () => { active = false; };
   }, [location.pathname, currentPage, localSearchQuery]);
 
   // Page-transition safety: reset the isolated History search when navigating
@@ -52,7 +54,7 @@ export default function History() {
     setCurrentPage(1);
   }, [timeRange, customStart, customEnd]);
 
-  const loadHistory = async () => {
+  const loadHistory = async (isActive = () => true) => {
     const requestId = ++historyRequestId.current;
     setIsLoading(true);
     setError(null);
@@ -62,7 +64,7 @@ export default function History() {
         skip: (currentPage - 1) * ITEMS_PER_PAGE,
         search: localSearchQuery.trim(),
       });
-      if (requestId !== historyRequestId.current) {return;}
+      if (!isActive() || requestId !== historyRequestId.current) {return;}
       const results = Array.isArray(data && data.entries) ? data.entries : [];
       setHistory(
         results.filter(Boolean).map((r, index) => ({
@@ -85,7 +87,7 @@ export default function History() {
       );
       setTotalCount(Number(data && data.totalCount) || 0);
     } catch (err) {
-      if (requestId !== historyRequestId.current) {return;}
+      if (!isActive() || requestId !== historyRequestId.current) {return;}
       if (err instanceof ApiError) {
         setError(err.message || 'Failed to load history.');
       } else {
@@ -94,7 +96,7 @@ export default function History() {
       setHistory([]);
       setTotalCount(0);
     } finally {
-      if (requestId === historyRequestId.current) {setIsLoading(false);}
+      if (isActive() && requestId === historyRequestId.current) {setIsLoading(false);}
     }
   };
 
@@ -116,7 +118,7 @@ export default function History() {
       return;
     }
     navigator.clipboard.writeText(text).catch((err) => {
-      setError(`Could not copy log details: ${err.message}`);
+      setError(`Could not copy log details: ${err?.message || 'Clipboard write failed.'}`);
     });
   };
 

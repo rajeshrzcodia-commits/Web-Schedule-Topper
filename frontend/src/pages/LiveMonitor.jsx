@@ -20,7 +20,9 @@ export default function LiveMonitor() {
   } = useOutletContext() || {};
 
   useEffect(() => {
-    loadLatest();
+    let active = true;
+    loadLatest(() => active);
+    return () => { active = false; };
   }, [location.pathname]);
 
   const hasCheckingMonitors = monitors.some((monitor) => monitor.status === 'checking');
@@ -102,7 +104,7 @@ export default function LiveMonitor() {
     };
   }, [setAvailableSchedules]);
 
-  const loadLatest = async () => {
+  const loadLatest = async (isActive = () => true) => {
     setIsLoading(true);
     setError(null);
     try {
@@ -110,8 +112,11 @@ export default function LiveMonitor() {
         fetchTargets(),
         fetchLatestResults(),
       ]);
-      const targets = targetsData.targets || [];
-      const results = resultsData.results || [];
+      if (!isActive()) {
+        return;
+      }
+      const targets = Array.isArray(targetsData?.targets) ? targetsData.targets.filter(Boolean) : [];
+      const results = Array.isArray(resultsData?.results) ? resultsData.results.filter(Boolean) : [];
 
       // Match the latest result to each target, ignoring results from before a
       // target was created so a newly added schedule shows its own scan state.
@@ -160,14 +165,18 @@ export default function LiveMonitor() {
         }))
       );
     } catch (err) {
+      if (!isActive()) {
+        return;
+      }
       if (err instanceof ApiError) {
         setError(err.message || 'Failed to load monitor status.');
       } else {
         setError('An unexpected error occurred while loading monitors.');
       }
-      console.error('Load latest results failed:', err);
     } finally {
-      setIsLoading(false);
+      if (isActive()) {
+        setIsLoading(false);
+      }
     }
   };
 
@@ -190,7 +199,6 @@ export default function LiveMonitor() {
       setError(deleteError instanceof ApiError
         ? deleteError.message || 'Failed to delete schedule.'
         : 'Failed to delete schedule.');
-      console.error('Delete schedule failed:', deleteError);
     }
   };
 

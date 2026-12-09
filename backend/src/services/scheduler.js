@@ -7,7 +7,7 @@ const { isDbConnected } = require('../config/mongoose');
 const { createLogger } = require('../config/logger');
 const { fetchTargetsFromCsv } = require('./csvService');
 const { checkTargets } = require('./uptimeService');
-const { sendAlert, recordEmailEvent, sendConfiguredNotification } = require('./emailService');
+const { sendAlert, recordEmailEvent, sendConfiguredNotification, notificationReceiptKey } = require('./emailService');
 
 const logger = createLogger('scheduler');
 
@@ -16,6 +16,7 @@ let isRunning = false;
 const pendingTargetScans = new Set();
 
 const stateCache = new Map();
+const runtimeKey = (url, userId) => JSON.stringify([userId ? String(userId) : '', String(url)]);
 
 const FREQUENCY_MINUTES = {
   'Every 15 Mins': 15,
@@ -38,36 +39,41 @@ const parseScheduleTime = (scheduleTime = '00:00') => {
 };
 
 const isTargetDue = (target, now) => {
-  const intervalMinutes =
-    FREQUENCY_MINUTES[target.frequency] !== undefined
-      ? FREQUENCY_MINUTES[target.frequency]
-      : DEFAULT_FREQUENCY_MINUTES;
-  const { hour, minute } = parseScheduleTime(target.scheduleTime);
-  const last = stateCache.get(target.url);
+  const last = stateCache.get(runtimeKey(target.url, target.userId));
   const lastScanTime = last ? new Date(last.timestamp) : null;
 
   // Never scanned before: always due on first run.
   if (!lastScanTime) return true;
 
-  const intervalMs = intervalMinutes * 60 * 1000;
-  let nextDue = new Date(lastScanTime.getTime() + intervalMs);
+  const schedules = Array.isArray(target.targetScopes) && target.targetScopes.length
+    ? target.targetScopes
+    : [target];
+  return schedules.some((scope) => {
+    const intervalMinutes = FREQUENCY_MINUTES[scope.frequency || target.frequency] !== undefined
+      ? FREQUENCY_MINUTES[scope.frequency || target.frequency]
+      : DEFAULT_FREQUENCY_MINUTES;
+    const { hour, minute } = parseScheduleTime(scope.scheduleTime || target.scheduleTime);
+    let nextDue = new Date(lastScanTime.getTime() + intervalMinutes * 60 * 1000);
 
-  // Respect the configured time of day: never run before today's scheduleTime.
-  const todayScheduled = new Date(now);
-  todayScheduled.setHours(hour, minute, 0, 0);
-  if (nextDue < todayScheduled) nextDue = todayScheduled;
-
-  return now >= nextDue;
+    // Any matching schedule becoming due makes the shared URL due for one check.
+    const todayScheduled = new Date(now);
+    todayScheduled.setHours(hour, minute, 0, 0);
+    if (nextDue < todayScheduled) nextDue = todayScheduled;
+    return now >= nextDue;
+  });
 };
 
 // Cooldown to prevent threshold-alert spam while still re-alerting at/above threshold.
 const ALERT_THRESHOLD_COOLDOWN_MS = 15 * 60 * 1000;
 const thresholdAlertTimestamps = new Map();
+const thresholdDeliveryReceipts = new Map();
 
-const clearTargetRuntimeState = ({ id, url } = {}) => {
+const clearTargetRuntimeState = ({ id, url, userId } = {}) => {
   if (url) {
-    stateCache.delete(url);
-    thresholdAlertTimestamps.delete(url);
+    const key = runtimeKey(url, userId);
+    stateCache.delete(key);
+    thresholdAlertTimestamps.delete(key);
+    thresholdDeliveryReceipts.delete(key);
   }
   if (id != null) {
     pendingTargetScans.delete(String(id));
@@ -86,14 +92,14 @@ const getPreviousState = async (url, userId) => {
   if (isDbConnected()) {
     try {
       const doc = await ScanResult.getLastResult(url, userId);
-      return pickNewer(doc, stateCache.get(url));
+      return pickNewer(doc, stateCache.get(runtimeKey(url, userId)));
     } catch (error) {
       logger.warn(
         `Could not read previous state for ${url} from MongoDB (${error.message}); using in-memory state.`
       );
     }
   }
-  return stateCache.get(url) || null;
+  return stateCache.get(runtimeKey(url, userId)) || null;
 };
 
 const computeConsecutiveFailures = (previousState, status) => {
@@ -112,7 +118,7 @@ const determineAlertType = (
   const isDown = result.status === 'down';
 
     if (wasUp && isDown) return 'down';
-    if (!wasUp && !isDown) return 'recovered';
+    if (!wasUp && !isDown) return 'recovery';
       if (isDown && consecutiveFailures >= threshold) return 'threshold';
   return null;
 };
@@ -246,27 +252,32 @@ const runScanCycle = async (config, options = {}) => {
     }
 
     // --- Combine CSV and database targets, deduplicating by URL ---
-    // Keep CSV's scan data when URLs overlap, while retaining each distinct
-    // per-target email so URL deduplication cannot suppress recipients.
+    // Group duplicate URLs only within the same owner so selected schedule
+    // matching and alert settings remain isolated across users.
     const allTargets = [...csvTargets, ...dbTargets];
-    const uniqueTargetsByUrl = new Map();
+    const uniqueTargetsByScope = new Map();
     for (const target of allTargets) {
       const targetAlertEmail =
         typeof target.alertEmail === 'string' ? target.alertEmail.trim() : '';
-      const existing = uniqueTargetsByUrl.get(target.url);
+      const targetScope = {
+        targetId: target.targetId || target._id || null,
+        alertEmail: targetAlertEmail,
+        name: target.name || '',
+        frequency: target.frequency || '',
+        scheduleTime: target.scheduleTime || '00:00',
+      };
+      const groupKey = runtimeKey(target.url, target.userId);
+      const existing = uniqueTargetsByScope.get(groupKey);
       if (!existing) {
-        uniqueTargetsByUrl.set(target.url, {
+        uniqueTargetsByScope.set(groupKey, {
           ...target,
-          alertEmails: targetAlertEmail ? [targetAlertEmail] : [],
+          targetScopes: [targetScope],
         });
-      } else if (
-        targetAlertEmail &&
-        !existing.alertEmails.includes(targetAlertEmail)
-      ) {
-        existing.alertEmails.push(targetAlertEmail);
+      } else if (!existing.targetScopes.some((scope) => String(scope.targetId || '') === String(targetScope.targetId || '') && scope.alertEmail === targetScope.alertEmail)) {
+        existing.targetScopes.push(targetScope);
       }
     }
-    const uniqueTargets = [...uniqueTargetsByUrl.values()];
+    const uniqueTargets = [...uniqueTargetsByScope.values()];
 
     if (uniqueTargets.length === 0) {
       if (csvError) {
@@ -289,7 +300,10 @@ const runScanCycle = async (config, options = {}) => {
     });
     logger.info(`Completed ${results.length} uptime check(s).`);
 
-    const threshold = config.scan.consecutiveFailureThreshold || 3;
+    const configuredThreshold = config.scan.consecutiveFailureThreshold;
+    const threshold = Number.isInteger(configuredThreshold) && configuredThreshold > 0
+      ? configuredThreshold
+      : 3;
 
         for (const result of results) {
       try {
@@ -300,15 +314,27 @@ const runScanCycle = async (config, options = {}) => {
         );
 
         const persistedResult = await persistResult(result, consecutiveFailures);
+        if (!persistedResult) {
+          logger.warn(`Skipping notifications for ${result.url}: scan state was not persisted, so transition delivery cannot be made restart-safe.`);
+          continue;
+        }
 
-                stateCache.set(result.url, {
+        const stateKey = runtimeKey(result.url, result.userId);
+        stateCache.set(stateKey, {
           status: result.status,
           consecutiveFailures,
           timestamp: new Date(),
         });
+        if (result.status === 'up') {
+          thresholdAlertTimestamps.delete(stateKey);
+          thresholdDeliveryReceipts.delete(stateKey);
+        }
 
         const userAlertConfig = result.userId ? alertConfigs.get(String(result.userId)) : null;
-        const resultThreshold = userAlertConfig ? userAlertConfig.failureThreshold : threshold;
+        const configuredUserThreshold = Number(userAlertConfig && userAlertConfig.failureThreshold);
+        const resultThreshold = Number.isInteger(configuredUserThreshold) && configuredUserThreshold > 0
+          ? configuredUserThreshold
+          : threshold;
         const alertType = determineAlertType(
           result,
           previousResult,
@@ -319,32 +345,77 @@ const runScanCycle = async (config, options = {}) => {
         let shouldSendAlert = true;
         if (alertType === 'threshold') {
           const nowMs = Date.now();
-          const lastSent = thresholdAlertTimestamps.get(result.url) || 0;
+          const lastSent = thresholdAlertTimestamps.get(stateKey) || 0;
           if (nowMs - lastSent < ALERT_THRESHOLD_COOLDOWN_MS) {
             shouldSendAlert = false;
-          } else {
-            thresholdAlertTimestamps.set(result.url, nowMs);
+          } else if (lastSent) {
+            thresholdAlertTimestamps.delete(stateKey);
+            thresholdDeliveryReceipts.delete(stateKey);
           }
         }
 
         if (alertType && shouldSendAlert) {
+          let deliveryAttempted = false;
+          let deliverySucceeded = true;
+          const deliveryReceipts = alertType === 'threshold'
+            ? (thresholdDeliveryReceipts.get(stateKey) || new Set())
+            : null;
           if (userAlertConfig) {
-            const selected = userAlertConfig.applyTo !== 'Selected Schedules' || (userAlertConfig.scheduleIds || []).some((id) => String(id) === String(result.targetId));
-            const eventEnabled = alertType === 'recovered' ? userAlertConfig.notifyUp : userAlertConfig.notifyDown;
+            const targetScopes = Array.isArray(result.targetScopes) ? result.targetScopes : [{ targetId: result.targetId }];
+            const selected = userAlertConfig.applyTo !== 'Selected Schedules' || targetScopes.some((scope) =>
+              scope.targetId && (userAlertConfig.scheduleIds || []).some((id) => String(id) === String(scope.targetId))
+            );
+            const eventEnabled = alertType === 'recovery' ? userAlertConfig.notifyUp : userAlertConfig.notifyDown;
             if (!selected || !eventEnabled) continue;
+            const selectedScope = targetScopes.find((scope) =>
+              userAlertConfig.applyTo !== 'Selected Schedules' || (userAlertConfig.scheduleIds || []).some((id) => String(id) === String(scope.targetId))
+            ) || targetScopes[0];
+            const notificationTarget = {
+              ...result,
+              _id: selectedScope && selectedScope.targetId ? selectedScope.targetId : result._id,
+              targetId: selectedScope && selectedScope.targetId ? selectedScope.targetId : result.targetId,
+              name: selectedScope && selectedScope.name ? selectedScope.name : result.name,
+            };
             try {
-              await sendConfiguredNotification(userAlertConfig, result, alertType);
+              const deliveryOptions = alertType === 'threshold'
+                ? {
+                  hasDelivered: (channel, destination) => deliveryReceipts.has(notificationReceiptKey(channel, destination)),
+                  onDelivered: (channel, destination) => deliveryReceipts.add(notificationReceiptKey(channel, destination)),
+                }
+                : {};
+              const deliveries = await sendConfiguredNotification(userAlertConfig, notificationTarget, alertType, deliveryOptions);
+              deliveryAttempted = true;
+              deliverySucceeded = Array.isArray(deliveries) && deliveries.length > 0;
             } catch (error) {
-              logger.error(`Configured notification failed for ${result.name || result.url}: ${error.message}`);
-              await recordEmailEvent({ target: result, eventType: 'alert', alertType, status: 'failed', error: error.message, scanResultId: persistedResult ? persistedResult._id : null });
+              deliveryAttempted = true;
+              deliverySucceeded = false;
+              const errorMessage = error?.message || 'Unknown notification error';
+              logger.error(`Configured notification failed for ${result.name || result.url}: ${errorMessage}`);
+              if (!error?.emailEventRecorded) {
+                // Avoid recording a conflicting 'failed' EmailLog when email was already
+                // delivered and logged as 'sent' but a later channel (Slack/webhook) failed.
+                const alreadySent = await EmailLog.findOne({
+                  scanResultId: persistedResult._id,
+                  userId: result.userId || null,
+                  eventType: 'alert',
+                  alertType,
+                  status: 'sent',
+                });
+                if (!alreadySent) {
+                  await recordEmailEvent({ target: notificationTarget, eventType: 'alert', alertType, status: 'failed', error: errorMessage, scanResultId: persistedResult._id });
+                }
+              }
+            }
+            if (alertType === 'threshold' && deliveryAttempted && deliverySucceeded) {
+              thresholdAlertTimestamps.set(stateKey, Date.now());
+              thresholdDeliveryReceipts.delete(stateKey);
+            } else if (alertType === 'threshold' && deliveryReceipts.size > 0) {
+              thresholdDeliveryReceipts.set(stateKey, deliveryReceipts);
             }
             continue;
           }
-          const targetAlertEmails = Array.isArray(result.alertEmails)
-            ? result.alertEmails
-            : result.alertEmail && result.alertEmail.trim()
-              ? [result.alertEmail.trim()]
-              : [];
+          const targetScopes = Array.isArray(result.targetScopes) ? result.targetScopes : [{ targetId: result.targetId, alertEmail: result.alertEmail || '' }];
+          const targetAlertEmails = [...new Set(targetScopes.map((scope) => scope.alertEmail).filter(Boolean))];
           // Fall back to ALERT_TO (config.smtp.to) when no per-target alert email is configured.
           const effectiveAlertEmails =
             targetAlertEmails.length > 0
@@ -365,28 +436,54 @@ const runScanCycle = async (config, options = {}) => {
             });
           } else {
             for (const targetAlertEmail of effectiveAlertEmails) {
+              const scope = targetScopes.find((item) => item.alertEmail === targetAlertEmail) || targetScopes[0];
+              const scopedTarget = {
+                ...result,
+                _id: scope.targetId || result._id,
+                targetId: scope.targetId || result.targetId,
+                name: scope.name || result.name,
+              };
+              const receiptKey = alertType === 'threshold'
+                ? notificationReceiptKey('email', targetAlertEmail)
+                : null;
+              if (receiptKey && deliveryReceipts.has(receiptKey)) {
+                deliveryAttempted = true;
+                continue;
+              }
               try {
                 const targetSmtpConfig = {
                   ...config.smtp,
                   to: targetAlertEmail,
                 };
-                await sendAlert(targetSmtpConfig, {
+                deliveryAttempted = true;
+                const sent = await sendAlert(targetSmtpConfig, {
                   type: alertType,
-                  target: result,
+                  target: scopedTarget,
                   result,
                   previousResult,
                   consecutiveFailures,
-                  scanResultId: persistedResult ? persistedResult._id : null,
+                  scanResultId: persistedResult._id,
                 });
-                logger.info(
-                  `Alert sent (${alertType}) for ${result.name || result.url}`
-                );
+                if (sent === true) {
+                  logger.info(`Alert sent (${alertType}) for ${result.name || result.url}`);
+                  if (receiptKey) deliveryReceipts.add(receiptKey);
+                } else {
+                  deliverySucceeded = false;
+                }
               } catch (error) {
+                deliveryAttempted = true;
+                deliverySucceeded = false;
                 logger.error(
                   `Failed to send "${alertType}" alert for ${result.name || result.url}: ${error.message}`
                 );
               }
             }
+          }
+          if (alertType === 'threshold' && deliveryAttempted && deliverySucceeded) {
+            thresholdAlertTimestamps.set(stateKey, Date.now());
+            thresholdDeliveryReceipts.delete(stateKey);
+          } else if (alertType === 'threshold' && deliveryReceipts.size > 0) {
+            thresholdDeliveryReceipts.set(stateKey, deliveryReceipts);
           }
         }
       } catch (error) {

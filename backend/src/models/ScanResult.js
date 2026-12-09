@@ -57,8 +57,7 @@ scanResultSchema.index(
 );
 
 scanResultSchema.statics.getLastResult = async function (url, userId) {
-  const filter = { url };
-  if (userId) filter.userId = userId;
+  const filter = { url, userId: userId || null };
   return this.findOne(filter).sort({ timestamp: -1 }).lean();
 };
 

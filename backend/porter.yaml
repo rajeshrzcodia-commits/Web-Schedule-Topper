@@ -54,6 +54,10 @@ parameters:
     type: string
     default: "3"
     description: Maximum retry attempts per scan target.
+  - name: consecutiveFailuresThreshold
+    type: string
+    default: "3"
+    description: Consecutive failures before a threshold alert is sent.
   - name: scanConcurrency
     type: string
     default: "10"
@@ -135,6 +139,8 @@ install:
         - -e
         - MAX_RETRIES={{ bundle.parameters.maxRetries }}
         - -e
+        - CONSECUTIVE_FAILURES_THRESHOLD={{ bundle.parameters.consecutiveFailuresThreshold }}
+        - -e
         - SCAN_CONCURRENCY={{ bundle.parameters.scanConcurrency }}
         - -e
         - SCAN_RETENTION_DAYS={{ bundle.parameters.scanRetentionDays }}
@@ -197,6 +203,8 @@ upgrade:
         - SCAN_TIMEOUT_MS={{ bundle.parameters.scanTimeoutMs }}
         - -e
         - MAX_RETRIES={{ bundle.parameters.maxRetries }}
+        - -e
+        - CONSECUTIVE_FAILURES_THRESHOLD={{ bundle.parameters.consecutiveFailuresThreshold }}
         - -e
         - SCAN_CONCURRENCY={{ bundle.parameters.scanConcurrency }}
         - -e

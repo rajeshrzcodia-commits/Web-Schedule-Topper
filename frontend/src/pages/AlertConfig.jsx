@@ -67,30 +67,59 @@ export default function AlertConfig() {
   }, [user]);
 
   const payload = () => ({ applyTo, scheduleIds: applyTo === 'Selected Schedules' ? scheduleIds : [], emailEnabled, alertEmail: email.trim(), slackEnabled, slackWebhook: slackWebhook.trim(), webhookEnabled, webhookUrl: webhookUrl.trim(), notifyDown, notifyUp, failureThreshold: Number(failureThreshold) });
+  const isPrivateIpHostname = (hostname) => {
+    const h = hostname.toLowerCase();
+    return /^(10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|0\.|2(2[4-9]|3[0-9])\.|2(4[0-9]|5[0-5])\.)/.test(h);
+  };
+
   const validateForm = (settings) => {
-    if (settings.emailEnabled && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(settings.alertEmail)) {
+    // M2: email required when enabled; format validated whenever non-empty.
+    const emailValue = typeof settings.alertEmail === 'string' ? settings.alertEmail.trim() : '';
+    if (settings.emailEnabled && !emailValue) {
       return 'Enter a valid email address to enable email alerts.';
     }
-    if (settings.slackEnabled) {
+    if (emailValue && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailValue)) {
+      return 'Enter a valid email address.';
+    }
+
+    // M1: failureThreshold must be an integer between 1 and 100.
+    const threshold = Number(settings.failureThreshold);
+    if (!Number.isInteger(threshold) || threshold < 1 || threshold > 100) {
+      return 'Failure threshold must be an integer between 1 and 100.';
+    }
+
+    // M3 + M4: Slack webhook URL required when enabled; format validated whenever non-empty.
+    const slackValue = typeof settings.slackWebhook === 'string' ? settings.slackWebhook.trim() : '';
+    if (settings.slackEnabled && !slackValue) {
+      return 'Slack webhook URL is required when Slack integration is enabled.';
+    }
+    if (slackValue) {
       try {
-        const url = new URL(settings.slackWebhook);
-        if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'hooks.slack.com' || (url.port && url.port !== '443') || !/^\/services\/[^/]+\/[^/]+\/[^/]+\/?$/.test(url.pathname) || url.username || url.password || url.hash) {
+        const url = new URL(slackValue);
+        if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'hooks.slack.com' || (url.port && url.port !== '443') || url.port === '0' || !/^\/services\/[^/]+\/[^/]+\/[^/]+\/?$/.test(url.pathname) || url.username || url.password || url.hash) {
           throw new Error();
         }
       } catch {
-        return 'Enter a valid HTTPS Slack incoming webhook URL to enable Slack integration.';
+        return 'Enter a valid HTTPS Slack incoming webhook URL.';
       }
     }
-    if (settings.webhookEnabled) {
+
+    // M3 + M4: Webhook URL required when enabled; format validated whenever non-empty.
+    const webhookValue = typeof settings.webhookUrl === 'string' ? settings.webhookUrl.trim() : '';
+    if (settings.webhookEnabled && !webhookValue) {
+      return 'Webhook URL is required when webhooks are enabled.';
+    }
+    if (webhookValue) {
       try {
-        const url = new URL(settings.webhookUrl);
-        if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password || url.hash || url.hostname.toLowerCase() === 'localhost' || /\.(localhost|local|internal|home|lan|test|invalid|onion)$/i.test(url.hostname)) {
+        const url = new URL(webhookValue);
+        if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password || url.hash || url.port === '0' || url.hostname.toLowerCase() === 'localhost' || /\.(localhost|local|internal|home|lan|test|invalid|onion)$/i.test(url.hostname) || isPrivateIpHostname(url.hostname)) {
           throw new Error();
         }
       } catch {
         return 'Enter a valid public HTTP(S) URL to enable webhooks.';
       }
     }
+
     return '';
   };
   const applyConfig = (saved) => {
@@ -109,6 +138,11 @@ export default function AlertConfig() {
   };
   const handleSaveSettings = async (e) => {
     e.preventDefault();
+    // M5: Selected Schedules with zero selection
+    if (applyTo === 'Selected Schedules' && targets.length > 0 && scheduleIds.length === 0) {
+      setValidationError('Select at least one schedule when "Apply to Schedule" is set to "Selected Schedules".');
+      return;
+    }
     const settings = payload();
     const error = validateForm(settings);
     if (error) { setValidationError(error); return; }

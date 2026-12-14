@@ -95,7 +95,7 @@
   font-size: 12px;
   font-weight: 700;
   color: var(--muted);
-  background: #FAFAFA;
+  background: var(--surface, #FAFAFA);
   border-bottom: 2px solid var(--border);
   border-right: 1px solid var(--border);
   white-space: nowrap;
@@ -126,11 +126,11 @@
 }
 
 .active-schedules-table tr:nth-child(even) td {
-  background: #FCFCFD;
+  background: var(--surface-subtle, #FCFCFD);
 }
 
 .active-schedules-table tr:hover td {
-  background: #F3F5F7;
+  background: var(--surface-hover, #F3F5F7);
 }
 
 .active-schedules-th-id,
@@ -198,7 +198,7 @@
   height: 28px;
   border: none;
   border-radius: 8px;
-  background: transparent;
+  background: var(--card);
   color: var(--muted);
   cursor: pointer;
   font-size: 14px;
@@ -207,7 +207,7 @@
 }
 
 .active-schedules-icon-btn:hover {
-  background: #F1F3F5;
+  background: var(--surface-hover, #F1F3F5);
   color: var(--ink);
 }
 
@@ -228,4 +228,141 @@
   font-size: 15px;
   font-weight: 600;
   color: var(--ink);
+}
+
+.active-schedules-edit-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(17, 24, 39, 0.58);
+}
+
+.active-schedules-edit-modal {
+  width: min(100%, 560px);
+  max-height: min(90vh, 760px);
+  overflow-y: auto;
+  padding: 24px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--card);
+  color: var(--ink);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.24);
+  font-family: 'Gilroy', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
+    Roboto, 'Helvetica Neue', Arial, sans-serif;
+}
+
+.active-schedules-edit-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 18px;
+}
+
+.active-schedules-edit-header h2 {
+  color: var(--ink);
+  font-size: 20px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.active-schedules-edit-close {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--ink);
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.active-schedules-edit-modal label {
+  display: block;
+  margin: 12px 0 0;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.active-schedules-edit-input {
+  display: block;
+  width: 100%;
+  min-height: 42px;
+  margin-top: 6px;
+  padding: 9px 11px;
+  border: 1px solid #60A5FA;
+  border-radius: 8px;
+  outline: none;
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.active-schedules-edit-input:focus {
+  border-color: #2563EB;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.2);
+}
+
+.active-schedules-edit-error {
+  margin-top: 12px;
+  color: #DC2626;
+  font-size: 13px;
+}
+
+.active-schedules-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 22px;
+}
+
+.active-schedules-edit-actions button {
+  min-height: 40px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.active-schedules-edit-actions button:disabled,
+.active-schedules-edit-close:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.active-schedules-edit-actions .active-schedules-edit-save {
+  border-color: #2563EB;
+  background: #2563EB;
+  color: #fff;
+}
+
+.active-schedules-edit-actions .active-schedules-edit-delete {
+  margin-right: auto;
+  border-color: #DC2626;
+  color: #DC2626;
+}
+
+@media (max-width: 560px) {
+  .active-schedules-edit-modal {
+    padding: 18px;
+  }
+  .active-schedules-edit-actions {
+    justify-content: stretch;
+  }
+  .active-schedules-edit-actions button {
+    flex: 1 1 auto;
+  }
 }

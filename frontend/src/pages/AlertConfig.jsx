@@ -27,6 +27,8 @@ export default function AlertConfig() {
   const [validationError, setValidationError] = useState('');
 
   const [testResult, setTestResult] = useState(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const [isTesting, setIsTesting] = useState(false);
 
   const showToast = useCallback((type, message) => {
     setToast({ type, message });
@@ -133,20 +135,32 @@ export default function AlertConfig() {
     if (error) { setValidationError(error); setTestResult(''); return; }
     setValidationError('');
     setTestResult('Sending test notification...');
-    try { const result = await testAlertConfig(settings); setTestResult(result?.message || 'Test notification sent.'); }
-    catch (error) { setTestResult(error?.message || 'Could not send test notification.'); }
+    setIsTesting(true);
+    try {
+      const result = await testAlertConfig(settings);
+      setTestResult(result?.message || 'Test notification sent.');
+    } catch (error) {
+      setTestResult(error?.message || 'Could not send test notification.');
+    } finally {
+      setIsTesting(false);
+    }
   };
   const handleSaveSettings = async (e) => {
     e.preventDefault();
     // M5: Selected Schedules with zero selection
-    if (applyTo === 'Selected Schedules' && targets.length > 0 && scheduleIds.length === 0) {
-      setValidationError('Select at least one schedule when "Apply to Schedule" is set to "Selected Schedules".');
+    if (applyTo === 'Selected Schedules' && scheduleIds.length === 0) {
+      if (targets.length === 0) {
+        setValidationError('No schedules are available to select. Create a schedule first.');
+      } else {
+        setValidationError('Select at least one schedule when "Apply to Schedule" is set to "Selected Schedules".');
+      }
       return;
     }
     const settings = payload();
     const error = validateForm(settings);
     if (error) { setValidationError(error); return; }
     setValidationError('');
+    setIsSaving(true);
     try {
       const result = await saveAlertConfig(settings);
       const saved = result?.config && typeof result.config === 'object' ? result.config : {};
@@ -168,6 +182,9 @@ export default function AlertConfig() {
       setConfig(snapshot); applyConfig(snapshot); showToast('success', 'Alert configurations saved successfully!'); setTestResult(null);
     }
     catch (error) { showToast('error', error?.message || 'Could not save alert settings.'); }
+    finally {
+      setIsSaving(false);
+    }
   };
   const defaultEmail = (user && user.email) || DEFAULT_EMAIL;
   return (
@@ -316,6 +333,8 @@ export default function AlertConfig() {
                     <input
                       type="number"
                       min="1"
+                      max="100"
+                      step="1"
                       placeholder="3"
                       className="alertconfig-field-input"
                       value={failureThreshold}
@@ -341,13 +360,14 @@ export default function AlertConfig() {
             <button
               type="button"
               className="alertconfig-btn-test"
+              disabled={isTesting}
               onClick={handleTestNotifications}
             >
-              Test Notifications
+              {isTesting ? 'Sending test notification...' : 'Test Notifications'}
             </button>
-            <button type="button" className="alertconfig-btn-test" onClick={() => { if (config) { applyConfig(config); setValidationError(''); setTestResult(null); } }}>Reset</button>
-            <button type="submit" className="alertconfig-btn-save">
-              <Save size={16} strokeWidth={2} /> Save Settings
+            <button type="button" className="alertconfig-btn-test" disabled={!config} onClick={() => { if (config) { applyConfig(config); setValidationError(''); setTestResult(null); } }}>Reset</button>
+            <button type="submit" className="alertconfig-btn-save" disabled={isSaving}>
+              {isSaving ? 'Saving...' : (<><Save size={16} strokeWidth={2} /> Save Settings</>)}
             </button>
           </div>
         </form>

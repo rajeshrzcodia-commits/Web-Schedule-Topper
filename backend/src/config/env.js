@@ -83,7 +83,6 @@ const config = {
     user: getString('SMTP_USER'),
     pass: getString('SMTP_PASS'),
     from: getString('ALERT_FROM'),
-    to: getString('ALERT_TO'),
   },
 
   ecomm: {

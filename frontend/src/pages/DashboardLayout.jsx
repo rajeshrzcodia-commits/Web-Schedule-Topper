@@ -1,6 +1,6 @@
 import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import { Outlet, useNavigate, useLocation } from 'react-router-dom';
-import { LogOut } from 'lucide-react';
+import { LogOut, Moon, Sun } from 'lucide-react';
 import logo from '../assets/logo.png';
 import { ROUTES } from '../config/routes';
 import { useAuth } from '../context/AuthContext';
@@ -11,9 +11,9 @@ const ROUTE_TITLES = {
   '/dashboard/new-check': { title: 'New Check', subtitle: 'Schedule a new uptime check for your website.' },
   '/dashboard/live-monitor': { title: 'Live Monitor', subtitle: 'Real-time status of your scheduled checks.' },
   '/dashboard/edit-profile': { title: 'Edit Profile', subtitle: 'Update your account details.' },
-  '/dashboard/active-schedules': { title: 'Active Schedules', subtitle: '' },
+  '/dashboard/active-schedules': { title: 'Active Schedules', subtitle: 'View and manage your scheduled uptime checks.' },
   '/dashboard/history': { title: 'History', subtitle: 'Track your website scans and alert logs.' },
-  '/dashboard/alert-config': { title: 'Alert Config', subtitle: '' },
+  '/dashboard/alert-config': { title: 'Alert Config', subtitle: 'Configure alert notifications for your scheduled checks.' },
 };
 
 const MENU = [
@@ -29,6 +29,18 @@ export default function DashboardLayout() {
   const location = useLocation();
   const { user, loading, logout } = useAuth();
   const [open, setOpen] = useState(false);
+  const [theme, setTheme] = useState('light');
+
+  useLayoutEffect(() => {
+    try {
+      const savedTheme = window.localStorage.getItem('dashboard-theme');
+      if (savedTheme === 'light' || savedTheme === 'dark') {
+        setTheme(savedTheme);
+      }
+    } catch {
+      // Storage may be unavailable in private or restricted browsing contexts.
+    }
+  }, []);
 
   // Isolated global search bar state — dedicated, separate hooks so there is
   // zero cross-field or cross-search state leakage.
@@ -129,7 +141,7 @@ export default function DashboardLayout() {
   // While auth is still loading, render a minimal shell.
   if (loading) {
     return (
-      <div className="dashboard">
+      <div className="dashboard" data-theme={theme}>
         <header className="dashboard-header">
           <div className="dashboard-header-branding">
             <h1 className="dashboard-title">{routeInfo.title}</h1>
@@ -181,6 +193,16 @@ export default function DashboardLayout() {
     navigate('/login', { replace: true });
   }, [logout, navigate]);
 
+  const toggleTheme = () => {
+    const nextTheme = theme === 'light' ? 'dark' : 'light';
+    setTheme(nextTheme);
+    try {
+      window.localStorage.setItem('dashboard-theme', nextTheme);
+    } catch {
+      // Keep the in-memory theme working if browser storage is unavailable.
+    }
+  };
+
   const queryLower = (globalSearchQuery || '').toLowerCase();
   const dropdownOptions = queryLower === ''
     ? []
@@ -192,7 +214,7 @@ export default function DashboardLayout() {
       });
 
   return (
-    <div className="dashboard">
+    <div className="dashboard" data-theme={theme}>
       <header className="dashboard-header">
         <div className="dashboard-navbar">
           <div className="dashboard-brand" onClick={() => navigate('/dashboard')}>
@@ -301,6 +323,16 @@ export default function DashboardLayout() {
                 </div>
               )}
             </div>
+            <button
+              type="button"
+              className="dashboard-theme-toggle"
+              onClick={toggleTheme}
+              aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`}
+              aria-pressed={theme === 'dark'}
+              title={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`}
+            >
+              {theme === 'light' ? <Moon size={16} aria-hidden="true" /> : <Sun size={16} aria-hidden="true" />}
+            </button>
             {user ? (
               <div
                 className="dashboard-user-dropdown"

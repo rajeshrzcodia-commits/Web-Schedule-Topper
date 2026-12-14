@@ -84,7 +84,7 @@
   padding: 0 12px;
   border: 1px solid var(--border);
   border-radius: 10px;
-  background: #fff;
+  background: var(--card);
   font-family: 'Gilroy', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
     Roboto, 'Helvetica Neue', Arial, sans-serif;
   font-size: 14px;
@@ -173,7 +173,7 @@
 }
 
 .live-monitor-monitors-table th {
-  background: #F8F9FA;
+  background: var(--surface, #F8F9FA);
   color: var(--muted);
   font-weight: 600;
   text-align: left;
@@ -195,7 +195,7 @@
 }
 
 .live-monitor-monitors-table tr:hover td {
-  background: #F7F9FA;
+  background: var(--surface-hover, #F7F9FA);
 }
 
 .live-monitor-monitor-name {
@@ -260,7 +260,7 @@
   height: 32px;
   border-radius: 8px;
   border: 1px solid var(--border);
-  background: #fff;
+  background: var(--card);
   color: var(--muted);
   cursor: pointer;
   transition: background 0.2s ease, color 0.2s ease;
@@ -273,8 +273,8 @@
 }
 
 .live-monitor-delete-btn:hover {
-  background: #FEF2F2;
-  border-color: #FECACA;
+  background: var(--danger-surface, #FEF2F2);
+  border-color: var(--danger-border, #FECACA);
   color: #DC2626;
 }
 
@@ -296,6 +296,80 @@
   font-size: 15px;
   font-weight: 600;
   color: var(--ink);
+}
+
+.live-monitor-delete-confirmation {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(17, 24, 39, 0.55);
+}
+
+.live-monitor-delete-confirmation-content {
+  width: min(100%, 440px);
+  padding: 24px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card);
+  color: var(--ink);
+  box-shadow: 0 20px 50px rgba(17, 24, 39, 0.2);
+}
+
+.live-monitor-delete-confirmation-content h2 {
+  margin-bottom: 14px;
+  font-size: 18px;
+}
+
+.live-monitor-delete-confirmation-content p {
+  margin-bottom: 8px;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+
+.live-monitor-delete-confirmation-content button,
+.live-monitor-undo-toast button {
+  margin: 10px 8px 0 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+
+.live-monitor-delete-confirmation-content button:last-child {
+  border-color: #DC2626;
+  background: #DC2626;
+  color: #fff;
+}
+
+.live-monitor-undo-toast {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 900;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 32px);
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  color: var(--ink);
+  box-shadow: 0 10px 30px rgba(17, 24, 39, 0.16);
+}
+
+.live-monitor-undo-toast button {
+  margin: 0;
+  border: none;
+  color: var(--brand);
+  font-weight: 600;
 }
 
 @media (max-width: 768px) {

@@ -41,6 +41,33 @@ export default function NewCheck() {
   const [isTesting, setIsTesting] = useState(false);
   const [testError, setTestError] = useState(null);
   const [lastTestResult, setLastTestResult] = useState(null);
+  const [siteUrlError, setSiteUrlError] = useState(null);
+  const [alertEmailError, setAlertEmailError] = useState(null);
+
+  const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+  const isValidUrl = (value) => {
+    if (!value || !value.trim()) {return false;}
+    try {
+      const url = new URL(value.trim());
+      return url.protocol === 'http:' || url.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  };
+
+  const validateSiteUrl = (value) => {
+    if (!value || !value.trim()) {return 'Site URL is required.';}
+    if (!isValidUrl(value)) {return 'Please enter a valid URL (http:// or https://).';}
+    return null;
+  };
+
+  const validateAlertEmail = (value) => {
+    const trimmed = value.trim();
+    if (!trimmed) {return null;} // optional
+    if (!EMAIL_REGEX.test(trimmed)) {return 'Please enter a valid email address.';}
+    return null;
+  };
 
   const handleSave = async (e) => {
     e.preventDefault();
@@ -48,17 +75,21 @@ export default function NewCheck() {
     setSaveError(null);
     setConfirmationEmail(null);
 
-    // Strict validation: block submission and navigation if required fields are missing.
-    if (!siteUrl || !siteUrl.trim()) {
-      setSaveError('Site URL is required.');
+    const urlError = validateSiteUrl(siteUrl);
+    if (urlError) {
+      setSiteUrlError(urlError);
       setIsSaving(false);
       return;
     }
-    if (!scheduleName || !scheduleName.trim()) {
-      setSaveError('Schedule Name is required.');
+    setSiteUrlError(null);
+
+    const emailError = validateAlertEmail(alertEmail);
+    if (emailError) {
+      setAlertEmailError(emailError);
       setIsSaving(false);
       return;
     }
+    setAlertEmailError(null);
 
     try {
       const payload = {
@@ -76,21 +107,10 @@ export default function NewCheck() {
       setConfirmationEmail(confirmation || null);
       setSaveError(null);
       setLastTestResult(null);
-
-      // Poll initial scan status so the user understands why a scan entry
-      // appears shortly after saving. The backend triggers triggerManualScan
-      // (fire-and-forget); persistResult writes the ScanResult after the check.
+      // The backend starts the initial scan asynchronously. Live Monitor owns
+      // status polling and can show Checking... while the result is pending.
       setScanStatus('running');
-      try {
-        await pollScanStatus(30);
-        setScanStatus('completed');
-      } catch {
-        setScanStatus('failed');
-      }
-
-      if (!confirmation || confirmation.status === 'sent') {
-        navigate('/dashboard/live-monitor');
-      }
+      navigate('/dashboard/live-monitor');
     } catch (error) {
       if (error instanceof ApiError) {
         setSaveError(error?.message || 'Failed to save target. Please try again.');
@@ -118,6 +138,14 @@ export default function NewCheck() {
     setIsTesting(true);
     setTestError(null);
     setLastTestResult(null);
+
+    const urlError = validateSiteUrl(siteUrl);
+    if (urlError) {
+      setSiteUrlError(urlError);
+      setIsTesting(false);
+      return;
+    }
+    setSiteUrlError(null);
 
     try {
       await triggerScan();
@@ -169,9 +197,15 @@ export default function NewCheck() {
               className="newcheck-input"
               value={siteUrl}
               onChange={(e) => setSiteUrl(e.target.value)}
+              onBlur={() => setSiteUrlError(validateSiteUrl(siteUrl))}
               spellCheck={false}
             />
           </div>
+          {siteUrlError && (
+            <p className="error-message" style={{ marginTop: '6px', color: '#DC2626', fontSize: '12px' }}>
+              {siteUrlError}
+            </p>
+          )}
         </div>
 
         <div className="newcheck-field">
@@ -228,9 +262,18 @@ export default function NewCheck() {
               placeholder="alerts@example.com"
               className="newcheck-input"
               value={alertEmail}
-              onChange={(e) => setAlertEmail(e.target.value)}
+              onChange={(e) => {
+                setAlertEmail(e.target.value);
+                setAlertEmailError(validateAlertEmail(e.target.value));
+              }}
+              onBlur={() => setAlertEmailError(validateAlertEmail(alertEmail))}
             />
           </div>
+          {alertEmailError && (
+            <p className="error-message" style={{ marginTop: '6px', color: '#DC2626', fontSize: '12px' }}>
+              {alertEmailError}
+            </p>
+          )}
         </div>
 
         <div className="newcheck-actions">

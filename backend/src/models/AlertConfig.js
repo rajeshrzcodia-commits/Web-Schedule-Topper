@@ -12,7 +12,7 @@ const alertConfigSchema = new mongoose.Schema({
   webhookUrl: { type: String, trim: true, default: '' },
   notifyDown: { type: Boolean, default: false },
   notifyUp: { type: Boolean, default: false },
-  failureThreshold: { type: Number, min: 1, default: 3 },
+  failureThreshold: { type: Number, min: 1, max: 100, default: 3 },
 }, { timestamps: true });
 
 module.exports = mongoose.models.AlertConfig || mongoose.model('AlertConfig', alertConfigSchema);

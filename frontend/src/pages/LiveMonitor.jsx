@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useOutletContext, useLocation } from 'react-router-dom';
 import { Clock, ChevronDown, Trash2 } from 'lucide-react';
 import { fetchTargets, fetchLatestResults, triggerScan, getScanStatus, deleteTarget } from '../api/endpoints';
@@ -12,6 +12,11 @@ export default function LiveMonitor() {
   const [monitors, setMonitors] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [deleteConfirmation, setDeleteConfirmation] = useState(null);
+  const [undoItems, setUndoItems] = useState([]);
+  const pendingDeletes = useRef(new Map());
+  const deletedIds = useRef(new Set());
+  const mounted = useRef(true);
 
   const {
     globalSearchQuery = '',
@@ -20,10 +25,20 @@ export default function LiveMonitor() {
   } = useOutletContext() || {};
 
   useEffect(() => {
+    mounted.current = true;
     let active = true;
     loadLatest(() => active);
     return () => { active = false; };
   }, [location.pathname]);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      pendingDeletes.current.forEach((pending) => clearTimeout(pending.timer));
+      pendingDeletes.current.clear();
+    };
+  }, []);
 
   const hasCheckingMonitors = monitors.some((monitor) => monitor.status === 'checking');
 
@@ -56,9 +71,11 @@ export default function LiveMonitor() {
             // A create-triggered scan may have started between the status read
             // and this request. The existing scan will still resolve statuses.
             if (!(scanError instanceof ApiError && scanError.status === 409)) {
-              setError(scanError instanceof ApiError
-                ? scanError.message || 'Failed to start site check.'
-                : 'Failed to start site check.');
+              if (!cancelled) {
+                setError(scanError instanceof ApiError
+                  ? scanError.message || 'Failed to start site check.'
+                  : 'Failed to start site check.');
+              }
             }
           }
         }
@@ -66,7 +83,8 @@ export default function LiveMonitor() {
         if (cancelled) {
           return;
         }
-        setMonitors((current) => current.map((monitor) => {
+        const blockedIds = new Set([...pendingDeletes.current.keys(), ...deletedIds.current]);
+        setMonitors((current) => current.filter((monitor) => !blockedIds.has(String(monitor.id))).map((monitor) => {
           const result = latestByUrl.get(monitor.url);
           const resultTime = result ? Date.parse(result.timestamp) || 0 : 0;
           const createdTime = Date.parse(monitor.createdAt) || 0;
@@ -133,8 +151,7 @@ export default function LiveMonitor() {
         return bt - at;
       });
 
-      setMonitors(
-        orderedTargets.map((t) => {
+      const loadedMonitors = orderedTargets.map((t) => {
           const r = resultByUrl[t.url];
           const resultIsCurrent = r
             && (Date.parse(r.timestamp) || 0) >= (Date.parse(t.createdAt) || 0);
@@ -152,13 +169,19 @@ export default function LiveMonitor() {
             active: t.active,
             createdAt: t.createdAt,
           };
-        })
-      );
+        });
+      const blockedIds = new Set([...pendingDeletes.current.keys(), ...deletedIds.current]);
+      setMonitors((current) => {
+        const currentById = new Map(current.map((monitor) => [String(monitor.id), monitor]));
+        const merged = loadedMonitors.filter((monitor) => !blockedIds.has(String(monitor.id)))
+          .map((monitor) => currentById.get(String(monitor.id)) || monitor);
+        return merged.filter((monitor, index) => merged.findIndex((item) => String(item.id) === String(monitor.id)) === index);
+      });
 
       // Populate availableSchedules for the global search dropdown so monitor
       // names/URLs can be searched from the top bar on any page.
       setAvailableSchedules?.(
-        orderedTargets.map((t) => ({
+        orderedTargets.filter((t) => !blockedIds.has(String(t._id || t.url))).map((t) => ({
           id: t._id || t.url,
           name: t.name || 'Unknown Monitor',
           url: t.url,
@@ -180,26 +203,51 @@ export default function LiveMonitor() {
     }
   };
 
-  const handleDelete = async (monitor) => {
-    setMonitors((current) => current.filter((item) => item.id !== monitor.id));
-    try {
-      await deleteTarget(monitor.id);
-      setAvailableSchedules?.((current) =>
-        (current || []).filter((item) => item.id !== monitor.id)
-      );
-    } catch (deleteError) {
-      setMonitors((current) => {
-        if (current.some((item) => item.id === monitor.id)) {
-          return current;
+  const handleDelete = (monitor) => setDeleteConfirmation(monitor);
+
+  const confirmDelete = () => {
+    const monitor = deleteConfirmation;
+    if (!monitor || monitor.id == null) {return;}
+    const id = String(monitor.id);
+    if (pendingDeletes.current.has(id)) {return;}
+    setDeleteConfirmation(null);
+    setError(null);
+    setMonitors((current) => current.filter((item) => String(item.id) !== id));
+    setAvailableSchedules?.((current) => (current || []).filter((item) => String(item.id) !== id));
+    const pending = { monitor, timer: null };
+    pending.timer = setTimeout(async () => {
+      if (!pendingDeletes.current.has(id)) {return;}
+      try {
+        await deleteTarget(id);
+        deletedIds.current.add(id);
+        pendingDeletes.current.delete(id);
+        if (mounted.current) {
+          setUndoItems((current) => current.filter((item) => item.id !== id));
         }
-        return [...current, monitor].sort((a, b) =>
-          (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0)
-        );
-      });
-      setError(deleteError instanceof ApiError
-        ? deleteError.message || 'Failed to delete schedule.'
-        : 'Failed to delete schedule.');
-    }
+      } catch (deleteError) {
+        pendingDeletes.current.delete(id);
+        if (mounted.current) {
+          setMonitors((current) => current.some((item) => String(item.id) === id) ? current : [...current, monitor].sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0)));
+          setAvailableSchedules?.((current) => [...(current || []).filter((item) => String(item.id) !== id), { id: monitor.id, name: monitor.name, url: monitor.url }]);
+          setUndoItems((current) => current.filter((item) => item.id !== id));
+          setError(deleteError instanceof ApiError ? deleteError.message || 'Failed to delete schedule.' : 'Failed to delete schedule.');
+        }
+      }
+    }, 8000);
+    pendingDeletes.current.set(id, pending);
+    setUndoItems((current) => [...current.filter((item) => item.id !== id), { id, name: monitor.name || 'Unknown Monitor' }]);
+  };
+
+  const undoDelete = (id) => {
+    const pending = pendingDeletes.current.get(String(id));
+    if (!pending) {return;}
+    clearTimeout(pending.timer);
+    pendingDeletes.current.delete(String(id));
+    const monitor = pending.monitor;
+    deletedIds.current.delete(String(id));
+    setMonitors((current) => current.some((item) => String(item.id) === String(id)) ? current : [...current, monitor].sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0)));
+    setAvailableSchedules?.((current) => [...(current || []).filter((item) => String(item.id) !== String(id)), { id: monitor.id, name: monitor.name, url: monitor.url }]);
+    setUndoItems((current) => current.filter((item) => item.id !== String(id)));
   };
 
   const statusLabel = (status) => {
@@ -304,6 +352,23 @@ export default function LiveMonitor() {
           )}
         </>
       )}
+      {deleteConfirmation && (
+        <div className="live-monitor-delete-confirmation" role="dialog" aria-modal="true" aria-labelledby="live-monitor-delete-title">
+          <div className="live-monitor-delete-confirmation-content">
+            <h2 id="live-monitor-delete-title">Delete schedule?</h2>
+            <p><strong>{deleteConfirmation.name || 'Unknown Monitor'}</strong></p>
+            <p>{deleteConfirmation.url}</p>
+            <button type="button" onClick={() => setDeleteConfirmation(null)}>Cancel</button>
+            <button type="button" onClick={confirmDelete}>Confirm Delete</button>
+          </div>
+        </div>
+      )}
+      {undoItems.map((item) => (
+        <div className="live-monitor-undo-toast" role="status" key={item.id}>
+          <span>{item.name} will be deleted — </span>
+          <button type="button" onClick={() => undoDelete(item.id)}>Undo</button>
+        </div>
+      ))}
     </div>
   );
 

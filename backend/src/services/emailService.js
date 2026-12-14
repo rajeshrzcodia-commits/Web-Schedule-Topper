@@ -28,15 +28,17 @@ const recordEmailEvent = async ({ target, eventType, alertType = '', status, rec
     return;
   }
   try {
+    const normalizedAlertType = typeof alertType === 'string' ? alertType.trim() : '';
+    const parsedRecipientCount = Number(recipientCount);
     await EmailLog.create({
       targetId: target._id || null,
       scanResultId: scanResultId || null,
       targetUrl: target.url,
       targetName: target.name || '',
       eventType,
-      alertType,
+      alertType: normalizedAlertType || (eventType === 'confirmation' ? 'confirmation' : 'alert'),
       status,
-      recipientCount,
+      recipientCount: Number.isInteger(parsedRecipientCount) && parsedRecipientCount >= 0 ? parsedRecipientCount : 0,
       userId: target.userId || null,
       error: error || null,
     });
@@ -274,7 +276,7 @@ const sendConfirmation = async (smtpConfig, toEmail, target) => {
     logger.info(
       `Confirmation email skipped for ${target.name || target.url}: no alertEmail configured.`
     );
-    await recordEmailEvent({ target, eventType: 'confirmation', status: 'skipped' });
+    await recordEmailEvent({ target, eventType: 'confirmation', alertType: 'confirmation', status: 'skipped', recipientCount: recipients.length });
     return;
   }
   if (!smtpConfig.from) {
@@ -282,7 +284,7 @@ const sendConfirmation = async (smtpConfig, toEmail, target) => {
       '[email-debug] sendConfirmation FAILED | no alert sender configured. Set ALERT_FROM.'
     );
     const error = new Error('No alert sender configured. Set ALERT_FROM.');
-    await recordEmailEvent({ target, eventType: 'confirmation', status: 'failed', recipientCount: recipients.length, error: error.message });
+    await recordEmailEvent({ target, eventType: 'confirmation', alertType: 'confirmation', status: 'failed', recipientCount: recipients.length, error: error.message });
     throw error;
   }
 
@@ -321,13 +323,13 @@ const sendConfirmation = async (smtpConfig, toEmail, target) => {
       subject,
       html,
     });
-    await recordEmailEvent({ target, eventType: 'confirmation', status: 'sent', recipientCount: recipients.length });
+    await recordEmailEvent({ target, eventType: 'confirmation', alertType: 'confirmation', status: 'sent', recipientCount: recipients.length });
     console.log(
       `[email-debug] sendConfirmation SUCCESS | sent to ${recipients.length} recipient(s) for ${target.name || target.url}`
     );
     logger.info(`Confirmation email sent to ${recipients.length} recipient(s) for ${target.name || target.url}.`);
   } catch (sendError) {
-    await recordEmailEvent({ target, eventType: 'confirmation', status: 'failed', recipientCount: recipients.length, error: sendError.message });
+    await recordEmailEvent({ target, eventType: 'confirmation', alertType: 'confirmation', status: 'failed', recipientCount: recipients.length, error: sendError.message });
     console.error(
       `[email-debug] sendConfirmation FAILED | target=${target.name || target.url} | error=${sendError.message}`
     );
@@ -339,15 +341,22 @@ const sendConfirmation = async (smtpConfig, toEmail, target) => {
 const sendConfiguredNotification = async (settings, target, type = 'test', options = {}) => {
   const message = { type, target: target || { name: 'Notification test', url: 'https://example.com' }, result: { status: type === 'recovery' ? 'up' : 'down', url: (target && target.url) || 'https://example.com', statusCode: null, responseTimeMs: null, error: type === 'test' ? 'Test notification' : null }, consecutiveFailures: 0 };
   const deliveries = [];
+  let emailSkipped = false;
   if (settings.emailEnabled) {
-    const to = (settings.alertEmail || config.smtp.to || '').trim();
-    if (to) {
+    const configuredRecipient = typeof options.emailRecipient === 'string'
+      ? options.emailRecipient
+      : settings.alertEmail;
+    const to = typeof configuredRecipient === 'string' ? configuredRecipient.trim() : '';
+    if (parseRecipients(to).length > 0) {
       if (options.hasDelivered?.('email', to)) {
         deliveries.push('email');
       } else if (await sendAlert({ ...config.smtp, to }, message)) {
         deliveries.push('email');
         options.onDelivered?.('email', to);
       }
+    } else if (options.emailRecipient !== undefined) {
+      emailSkipped = true;
+      await recordEmailEvent({ target: message.target, eventType: 'alert', alertType: type, status: 'skipped', error: 'No valid target or owner email is available.' });
     }
   }
   const payload = JSON.stringify({ text: `Web Schedule Topper ${type}: ${message.target.name || message.target.url}` });
@@ -369,7 +378,18 @@ const sendConfiguredNotification = async (settings, target, type = 'test', optio
       options.onDelivered?.('webhook', settings.webhookUrl);
     }
   }
-  if (!deliveries.length) throw new Error('No enabled notification channel is configured.');
+  if (!deliveries.length && !emailSkipped) {
+    if (settings.emailEnabled) {
+      const configuredRecipient = typeof options.emailRecipient === 'string'
+        ? options.emailRecipient
+        : settings.alertEmail;
+      const to = typeof configuredRecipient === 'string' ? configuredRecipient.trim() : '';
+      if (parseRecipients(to).length === 0) {
+        throw new Error('Email alerts are enabled but no valid recipient email is configured.');
+      }
+    }
+    throw new Error('No enabled notification channel is configured.');
+  }
   return deliveries;
 };
 

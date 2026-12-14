@@ -96,7 +96,7 @@
   padding: 0 16px;
   border: 1px solid var(--border);
   border-radius: 12px;
-  background: #fff;
+  background: var(--card);
   font-family: 'Gilroy', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
     Roboto, 'Helvetica Neue', Arial, sans-serif;
   font-size: 16px;
@@ -117,7 +117,7 @@
   padding: 0 16px;
   border: 1px solid var(--border);
   border-radius: 12px;
-  background: #fff;
+  background: var(--card);
   font-family: 'Gilroy', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
     Roboto, 'Helvetica Neue', Arial, sans-serif;
   font-size: 16px;
@@ -172,7 +172,7 @@
 }
 
 .newcheck-input::placeholder {
-  color: #9CA3AF;
+  color: var(--muted);
 }
 
 .newcheck-input:focus,
@@ -207,8 +207,14 @@
 }
 
 .newcheck-btn-quick-test:hover {
-  background: #ECF7F2;
+  background: var(--surface-hover, #ECF7F2);
   border-color: var(--brand-hover);
+}
+
+.dashboard[data-theme="dark"] .newcheck-form > div[style] {
+  background: var(--card) !important;
+  border-color: var(--border) !important;
+  color: var(--ink) !important;
 }
 
 .newcheck-btn-save {

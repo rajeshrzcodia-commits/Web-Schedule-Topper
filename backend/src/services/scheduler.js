@@ -2,6 +2,7 @@ const schedule = require('node-schedule');
 const ScanResult = require('../models/ScanResult');
 const EmailLog = require('../models/EmailLog');
 const Target = require('../models/Target');
+const User = require('../models/User');
 const AlertConfig = require('../models/AlertConfig');
 const { isDbConnected } = require('../config/mongoose');
 const { createLogger } = require('../config/logger');
@@ -10,6 +11,7 @@ const { checkTargets } = require('./uptimeService');
 const { sendAlert, recordEmailEvent, sendConfiguredNotification, notificationReceiptKey } = require('./emailService');
 
 const logger = createLogger('scheduler');
+const isValidEmail = (value) => typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
 
 let scheduledJob = null;
 let isRunning = false;
@@ -30,12 +32,29 @@ const FREQUENCY_MINUTES = {
 const DEFAULT_FREQUENCY_MINUTES = 1440; // Daily
 
 const parseScheduleTime = (scheduleTime = '00:00') => {
-  const match = String(scheduleTime).match(/^(\d{1,2}):(\d{2})$/);
-  if (!match) return { hour: 0, minute: 0 };
-  return {
-    hour: Math.min(23, Math.max(0, parseInt(match[1], 10))),
-    minute: Math.min(59, Math.max(0, parseInt(match[2], 10))),
-  };
+  const time = String(scheduleTime).trim();
+
+  // 24-hour format: HH:MM (e.g., "00:00", "14:30")
+  const match24 = time.match(/^(\d{1,2}):(\d{2})$/);
+  if (match24) {
+    return {
+      hour: Math.min(23, Math.max(0, parseInt(match24[1], 10))),
+      minute: Math.min(59, Math.max(0, parseInt(match24[2], 10))),
+    };
+  }
+
+  // 12-hour format with AM/PM: H:00 AM/PM (e.g., "12:00 AM", "1:00 PM")
+  const match12 = time.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+  if (match12) {
+    let hour = parseInt(match12[1], 10);
+    const minute = Math.min(59, Math.max(0, parseInt(match12[2], 10)));
+    const isPM = match12[3].toUpperCase() === 'PM';
+    if (isPM && hour !== 12) hour += 12;
+    if (!isPM && hour === 12) hour = 0;
+    return { hour: Math.min(23, Math.max(0, hour)), minute };
+  }
+
+  return { hour: 0, minute: 0 };
 };
 
 const isTargetDue = (target, now) => {
@@ -234,7 +253,16 @@ const runScanCycle = async (config, options = {}) => {
       const activeTargets = await Target.find(targetFilter).lean();
       const userIds = [...new Set(activeTargets.map((target) => String(target.userId || '')).filter(Boolean))];
       const savedConfigs = userIds.length ? await AlertConfig.find({ userId: { $in: userIds } }).lean() : [];
+      let owners = [];
+      if (userIds.length) {
+        try {
+          owners = await User.find({ _id: { $in: userIds } }).select('email').lean();
+        } catch (ownerLookupError) {
+          logger.warn(`Could not resolve target owner emails: ${ownerLookupError.message}`);
+        }
+      }
       alertConfigs = new Map(savedConfigs.map((item) => [String(item.userId), item]));
+      const ownerEmails = new Map(owners.map((owner) => [String(owner._id), typeof owner.email === 'string' ? owner.email.trim() : '']));
       dbTargets = activeTargets.map((t) => ({
         url: t.url,
         name: t.name || '',
@@ -244,6 +272,7 @@ const runScanCycle = async (config, options = {}) => {
         frequency: t.frequency || '',
         _id: t._id.toString(),
         userId: t.userId || null,
+        ownerEmail: ownerEmails.get(String(t.userId || '')) || '',
         targetId: String(t._id),
       }));
       logger.info(`Fetched ${dbTargets.length} active target(s) from database.`);
@@ -262,6 +291,7 @@ const runScanCycle = async (config, options = {}) => {
       const targetScope = {
         targetId: target.targetId || target._id || null,
         alertEmail: targetAlertEmail,
+        ownerEmail: typeof target.ownerEmail === 'string' ? target.ownerEmail.trim() : '',
         name: target.name || '',
         frequency: target.frequency || '',
         scheduleTime: target.scheduleTime || '00:00',
@@ -383,7 +413,14 @@ const runScanCycle = async (config, options = {}) => {
                   onDelivered: (channel, destination) => deliveryReceipts.add(notificationReceiptKey(channel, destination)),
                 }
                 : {};
-              const deliveries = await sendConfiguredNotification(userAlertConfig, notificationTarget, alertType, deliveryOptions);
+              const selectedScopeEmail = selectedScope && isValidEmail(selectedScope.alertEmail) ? selectedScope.alertEmail.trim() : '';
+              const selectedOwnerEmail = selectedScope && isValidEmail(selectedScope.ownerEmail) ? selectedScope.ownerEmail.trim() : '';
+              const ownerEmail = isValidEmail(result.ownerEmail) ? result.ownerEmail.trim() : '';
+              const emailRecipient = selectedScopeEmail || selectedOwnerEmail || ownerEmail;
+              const deliveries = await sendConfiguredNotification(userAlertConfig, notificationTarget, alertType, {
+                ...deliveryOptions,
+                emailRecipient,
+              });
               deliveryAttempted = true;
               deliverySucceeded = Array.isArray(deliveries) && deliveries.length > 0;
             } catch (error) {
@@ -415,14 +452,13 @@ const runScanCycle = async (config, options = {}) => {
             continue;
           }
           const targetScopes = Array.isArray(result.targetScopes) ? result.targetScopes : [{ targetId: result.targetId, alertEmail: result.alertEmail || '' }];
-          const targetAlertEmails = [...new Set(targetScopes.map((scope) => scope.alertEmail).filter(Boolean))];
-          // Fall back to ALERT_TO (config.smtp.to) when no per-target alert email is configured.
-          const effectiveAlertEmails =
-            targetAlertEmails.length > 0
-              ? targetAlertEmails
-              : config.smtp.to
-                ? [config.smtp.to]
-                : [];
+          const targetAlertEmails = [...new Set(targetScopes.map((scope) => {
+            const explicit = typeof scope.alertEmail === 'string' ? scope.alertEmail.trim() : '';
+            const ownerEmail = typeof scope.ownerEmail === 'string' ? scope.ownerEmail.trim() : '';
+            const recipient = explicit || ownerEmail;
+            return isValidEmail(recipient) ? recipient : '';
+          }).filter(Boolean))];
+          const effectiveAlertEmails = targetAlertEmails;
           if (effectiveAlertEmails.length === 0) {
             logger.info(
               `Alert skipped for ${result.name || result.url}: no alertEmail configured. Down alert email not sent.`

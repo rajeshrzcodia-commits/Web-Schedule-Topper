@@ -1,7 +1,7 @@
 import { useCallback } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Clock, Monitor, Activity, History, Settings, LogOut } from 'lucide-react';
-import logo from '../assets/mainlogo.png';
+import logo from '../assets/logo.png';
 import { useAuth } from '../context/AuthContext';
 import './Sidebar.css';
 

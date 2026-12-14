@@ -64,8 +64,12 @@ export const fetchResults = (params = {}) => {
 export const fetchHistory = (params = {}) => {
   const query = new URLSearchParams();
   if (params.search) {query.set('search', params.search);}
-  if (params.limit) {query.set('limit', String(params.limit));}
+  if (params.limit !== undefined) {query.set('limit', String(params.limit));}
   if (params.skip !== undefined) {query.set('skip', String(params.skip));}
+  if (params.recordType) {query.set('recordType', params.recordType);}
+  if (params.start) {query.set('start', params.start);}
+  if (params.end) {query.set('end', params.end);}
+  if (params.targetUrl) {query.set('targetUrl', params.targetUrl);}
   const qs = query.toString() ? `?${query.toString()}` : '';
   return apiClient.get(`/api/history${qs}`);
 };

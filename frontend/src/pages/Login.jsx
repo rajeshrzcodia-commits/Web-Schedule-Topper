@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Eye, EyeOff } from 'lucide-react';
 import { ApiError } from '../api/client';
 import { useAuth } from '../context/AuthContext';
-import logo from '../assets/mainlogo.png';
+import logo from '../assets/logo.png';
 import './Auth.css';
 
 export default function Login() {
@@ -26,8 +26,33 @@ export default function Login() {
   const [googleReady, setGoogleReady] = useState(
     () => typeof window !== 'undefined' && Boolean(window.google?.accounts?.id)
   );
+  const [theme, setTheme] = useState('light');
   const googleInitialized = useRef(false);
   const next = new URLSearchParams(location.search).get('next');
+
+  // Sync Login with the app-wide persisted theme (light/dark) so it never
+  // renders stuck in the wrong theme when the rest of the app is in the other.
+  useLayoutEffect(() => {
+    try {
+      const savedTheme = window.localStorage.getItem('dashboard-theme');
+      if (savedTheme === 'light' || savedTheme === 'dark') {
+        setTheme(savedTheme);
+      }
+    } catch {
+      // Storage may be unavailable in private/restricted browsing contexts.
+    }
+  }, []);
+
+  // Keep theme in sync across tabs when the theme toggle changes it elsewhere.
+  useEffect(() => {
+    const handleStorage = (event) => {
+      if (event.key === 'dashboard-theme' && (event.newValue === 'light' || event.newValue === 'dark')) {
+        setTheme(event.newValue);
+      }
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, []);
 
   useEffect(() => {
     if (isAuthenticated) {navigate(next || '/dashboard', { replace: true });}
@@ -153,7 +178,7 @@ export default function Login() {
   const googleConfigured = Boolean(import.meta.env.VITE_GOOGLE_CLIENT_ID && googleReady);
 
   return (
-    <main className="login-page auth-page">
+    <main className="login-page auth-page" data-theme={theme}>
       <section className="login-card auth-card" aria-labelledby="login-title">
         {loading ? <div className="auth-loading">Loading...</div> : <>
           {logo && <img src={logo} alt="Web Schedule Topper" className="login-logo auth-logo" onError={(event) => { event.currentTarget.style.display = 'none'; }} />}

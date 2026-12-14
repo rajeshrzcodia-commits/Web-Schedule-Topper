@@ -4,6 +4,7 @@ const mongoose = require('mongoose');
 const ScanResult = require('../models/ScanResult');
 const EmailLog = require('../models/EmailLog');
 const Target = require('../models/Target');
+const User = require('../models/User');
 const AlertConfig = require('../models/AlertConfig');
 const { isDbConnected } = require('../config/mongoose');
 const { config } = require('../config/env');
@@ -182,6 +183,27 @@ router.post('/api/targets', requireAuth, async (req, res) => {
       return sendError(res, 400, validation.reason || 'Invalid URL');
     }
 
+    const ALLOWED_FREQUENCIES = [
+      'Every 15 Mins',
+      'Every 30 Mins',
+      'Every Hour',
+      'Every 6 Hours',
+      'Every 12 Hours',
+      'Daily',
+    ];
+    const trimmedFrequency = frequency && typeof frequency === 'string' ? frequency.trim() : '';
+    if (trimmedFrequency && !ALLOWED_FREQUENCIES.includes(trimmedFrequency)) {
+      return sendError(res, 400, 'Invalid check frequency');
+    }
+
+    const trimmedExpectedStatusCode =
+      expectedStatusCode !== undefined && expectedStatusCode !== null
+        ? Number(expectedStatusCode)
+        : 200;
+    if (!Number.isInteger(trimmedExpectedStatusCode) || trimmedExpectedStatusCode < 100 || trimmedExpectedStatusCode > 599) {
+      return sendError(res, 400, 'expectedStatusCode must be an integer between 100 and 599');
+    }
+
     const derivedName = name && name.trim()
       ? name.trim()
       : validation.url
@@ -192,12 +214,9 @@ router.post('/api/targets', requireAuth, async (req, res) => {
       url: validation.url,
       name: derivedName,
       scheduleTime: scheduleTime && scheduleTime.trim() ? scheduleTime.trim() : '00:00',
-      frequency: frequency && frequency.trim() ? frequency.trim() : '',
+      frequency: trimmedFrequency,
       alertEmail: targetAlertEmail,
-      expectedStatusCode:
-        expectedStatusCode !== undefined && expectedStatusCode !== null
-          ? expectedStatusCode
-          : 200,
+      expectedStatusCode: trimmedExpectedStatusCode,
       active: active !== undefined ? active : true,
       userId: req.user.id,
     });
@@ -209,13 +228,23 @@ router.post('/api/targets', requireAuth, async (req, res) => {
       logger.error(`Initial scan failed for ${target.url}: ${scanErr.message}`);
     });
 
-    const fallbackTo = config.smtp.to || '';
-    const effectiveTo = targetAlertEmail || fallbackTo;
+    let ownerEmail = typeof req.user?.email === 'string' ? req.user.email.trim() : '';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ownerEmail)) {
+      ownerEmail = '';
+      try {
+        const owner = await User.findById(target.userId).select('email').lean();
+        const candidate = typeof owner?.email === 'string' ? owner.email.trim() : '';
+        if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidate)) ownerEmail = candidate;
+      } catch (lookupError) {
+        logger.warn(`Could not resolve owner email for confirmation to ${target.url}: ${lookupError.message}`);
+      }
+    }
+    const effectiveTo = targetAlertEmail || ownerEmail;
 
     const confirmationEmail = {
       status: effectiveTo ? 'failed' : 'skipped',
       to: effectiveTo,
-      ...(effectiveTo ? {} : { error: 'No alert email was configured.' }),
+      ...(effectiveTo ? {} : { error: 'No valid target or owner email is available.' }),
     };
 
     if (effectiveTo) {
@@ -394,21 +423,54 @@ router.get('/api/history', requireAuth, async (req, res) => {
     const limit = clampLimit(req.query.limit);
     const skip = Math.max(0, parseInt(req.query.skip, 10) || 0);
     const search = String(req.query.search || '').trim();
-    const scanMatch = search
-      ? { $or: ['name', 'url', 'error'].map((field) => ({ [field]: { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } })) }
-      : null;
-    const emailMatch = search
-      ? { $or: ['targetName', 'targetUrl', 'error', 'eventType', 'alertType', 'status'].map((field) => ({ [field]: { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } })) }
-      : null;
+    const recordType = ['scan', 'email'].includes(req.query.recordType) ? req.query.recordType : null;
+    const targetUrl = typeof req.query.targetUrl === 'string' ? req.query.targetUrl.trim() : '';
+    if (targetUrl.length > 2048) return sendError(res, 400, 'History target URL is too long');
+    const start = req.query.start ? new Date(req.query.start) : null;
+    const end = req.query.end ? new Date(req.query.end) : null;
+    if ((req.query.start && Number.isNaN(start.getTime())) || (req.query.end && Number.isNaN(end.getTime()))) {
+      return sendError(res, 400, 'Invalid history date range');
+    }
+    if (start && end && start > end) return sendError(res, 400, 'History start date must be before end date');
+    const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const pipeline = [
-      ...(scanMatch ? [{ $match: scanMatch }] : []),
       { $match: { userId: userObjectId } },
       { $project: { _id: { $toString: '$_id' }, recordType: { $literal: 'scan' }, timestamp: 1, url: 1, name: 1, status: 1, statusCode: 1, responseTimeMs: 1, error: 1, errorMessage: '$error', consecutiveFailures: 1, eventType: { $literal: null }, emailStatus: { $literal: null }, alertType: { $literal: null }, recipientCount: { $literal: null } } },
       { $unionWith: { coll: EmailLog.collection.name, pipeline: [
-        ...(emailMatch ? [{ $match: emailMatch }] : []),
         { $match: { userId: userObjectId } },
-        { $project: { _id: { $toString: '$_id' }, recordType: { $literal: 'email' }, timestamp: 1, url: '$targetUrl', name: '$targetName', status: '$status', statusCode: { $literal: null }, responseTimeMs: { $literal: null }, error: 1, errorMessage: '$error', consecutiveFailures: { $literal: null }, eventType: 1, emailStatus: '$status', alertType: 1, recipientCount: 1 } },
+        { $project: {
+          _id: { $toString: '$_id' }, recordType: { $literal: 'email' }, timestamp: 1,
+          url: '$targetUrl', name: '$targetName', status: '$status', statusCode: { $literal: null },
+          responseTimeMs: { $literal: null }, error: 1, errorMessage: '$error', consecutiveFailures: { $literal: null },
+          eventType: 1, emailStatus: '$status',
+          alertType: {
+            $let: {
+              vars: {
+                normalizedAlertType: { $toLower: { $trim: { input: { $convert: { input: '$alertType', to: 'string', onError: '', onNull: '' } } } } },
+                normalizedStatus: { $toLower: { $convert: { input: '$status', to: 'string', onError: '', onNull: '' } } },
+                normalizedRecipientCount: { $convert: { input: '$recipientCount', to: 'int', onError: 0, onNull: 0 } },
+              },
+              in: { $switch: {
+                branches: [
+                  { case: { $or: [
+                    { $and: [{ $eq: ['$$normalizedStatus', 'skipped'] }, { $eq: ['$$normalizedRecipientCount', 0] }] },
+                    { $in: ['$$normalizedAlertType', ['no email', 'no_email']] },
+                  ] }, then: 'No Email' },
+                  { case: { $eq: ['$$normalizedAlertType', 'test'] }, then: 'Test' },
+                ],
+                default: 'Email',
+              } },
+            },
+          },
+          recipientCount: { $convert: { input: '$recipientCount', to: 'int', onError: 0, onNull: 0 } },
+        } },
       ] } },
+      ...((recordType || targetUrl || start || end || search) ? [{ $match: {
+        ...(recordType ? { recordType } : {}),
+        ...(targetUrl ? { url: targetUrl } : {}),
+        ...(start || end ? { timestamp: { ...(start ? { $gte: start } : {}), ...(end ? { $lte: end } : {}) } } : {}),
+        ...(search ? { $or: ['name', 'url', 'error', 'eventType', 'alertType', 'status', 'statusCode', 'responseTimeMs', 'consecutiveFailures', 'recipientCount', 'recordType'].map((field) => ({ [field]: { $regex: escapedSearch, $options: 'i' } })) } : {}),
+      } }] : []),
       { $sort: { timestamp: -1, _id: -1 } },
       { $facet: { entries: [{ $skip: skip }, { $limit: limit }], total: [{ $count: 'count' }] } },
     ];

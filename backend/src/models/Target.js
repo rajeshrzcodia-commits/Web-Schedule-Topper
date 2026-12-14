@@ -21,6 +21,10 @@ const targetSchema = new mongoose.Schema(
       type: String,
       trim: true,
       default: '',
+      validate: {
+        validator: (v) => !v || ['Every 15 Mins', 'Every 30 Mins', 'Every Hour', 'Every 6 Hours', 'Every 12 Hours', 'Daily'].includes(v),
+        message: 'Invalid check frequency',
+      },
     },
     alertEmail: {
       type: String,
@@ -34,6 +38,8 @@ const targetSchema = new mongoose.Schema(
     expectedStatusCode: {
       type: Number,
       default: 200,
+      min: 100,
+      max: 599,
     },
     active: {
       type: Boolean,

@@ -14,6 +14,7 @@ const ROUTE_TITLES = {
   '/dashboard/active-schedules': { title: 'Active Schedules', subtitle: 'View and manage your scheduled uptime checks.' },
   '/dashboard/history': { title: 'History', subtitle: 'Track your website scans and alert logs.' },
   '/dashboard/alert-config': { title: 'Alert Config', subtitle: 'Configure alert notifications for your scheduled checks.' },
+  '/dashboard/billing': { title: 'Plans & Billing', subtitle: 'Choose a plan and manage your site limit.' },
 };
 
 const MENU = [
@@ -22,6 +23,7 @@ const MENU = [
   { key: 'active-schedules', label: 'Active Schedules', route: '/dashboard/active-schedules' },
   { key: 'history', label: 'History', route: '/dashboard/history' },
   { key: 'alert-config', label: 'Alert Config', route: '/dashboard/alert-config' },
+  { key: 'billing', label: 'Plans', route: '/dashboard/billing' },
 ];
 
 export default function DashboardLayout() {
@@ -219,14 +221,15 @@ export default function DashboardLayout() {
         <div className="dashboard-navbar">
           <div className="dashboard-brand" onClick={() => navigate('/dashboard')}>
             {logo && (
-              <img
-                src={logo}
-                alt="Web Schedule Topper"
-                className="dashboard-brand-logo"
-                onError={(e) => {
-                  e.target.style.display = 'none';
-                }}
-              />
+              <span className="dashboard-brand-logo">
+                <img
+                  src={logo}
+                  alt="Web Schedule Topper"
+                  onError={(e) => {
+                    e.currentTarget.parentElement.style.display = 'none';
+                  }}
+                />
+              </span>
             )}
             <div className="dashboard-brand-name">
               <span className="dashboard-brand-line-1">Web Schedule</span>

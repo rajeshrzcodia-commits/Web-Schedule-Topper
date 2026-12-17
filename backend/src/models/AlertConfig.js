@@ -13,6 +13,15 @@ const alertConfigSchema = new mongoose.Schema({
   notifyDown: { type: Boolean, default: false },
   notifyUp: { type: Boolean, default: false },
   failureThreshold: { type: Number, min: 1, max: 100, default: 3 },
+
+  // Alter Email + OTP verification fields
+  alterEmail: { type: String, trim: true, default: '' },
+  alterEmailVerified: { type: Boolean, default: false },
+  otpCode: { type: String, trim: true, default: '' },
+  otpExpiry: { type: Date, default: null },
+  otpAttempts: { type: Number, default: 0, min: 0 },
+  otpLockedUntil: { type: Date, default: null },
+  otpResendCooldownUntil: { type: Date, default: null },
 }, { timestamps: true });
 
 module.exports = mongoose.models.AlertConfig || mongoose.model('AlertConfig', alertConfigSchema);

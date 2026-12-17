@@ -30,6 +30,9 @@ export const fetchTargets = () => apiClient.get('/api/targets');
 export const fetchAlertConfig = () => apiClient.get('/api/alert-config');
 export const saveAlertConfig = (payload) => apiClient.put('/api/alert-config', payload);
 export const testAlertConfig = (payload) => apiClient.post('/api/alert-config/test', payload);
+export const sendOtp = (payload) => apiClient.post('/api/alert-config/send-otp', payload);
+export const verifyOtp = (payload) => apiClient.post('/api/alert-config/verify-otp', payload);
+export const resendOtp = (payload) => apiClient.post('/api/alert-config/resend-otp', payload);
 
 /** Create a new monitoring target/schedule. */
 export const createTarget = (payload) => apiClient.post('/api/targets', payload);
@@ -70,6 +73,7 @@ export const fetchHistory = (params = {}) => {
   if (params.start) {query.set('start', params.start);}
   if (params.end) {query.set('end', params.end);}
   if (params.targetUrl) {query.set('targetUrl', params.targetUrl);}
+  if (params.targetId) {query.set('targetId', params.targetId);}
   const qs = query.toString() ? `?${query.toString()}` : '';
   return apiClient.get(`/api/history${qs}`);
 };
@@ -108,3 +112,22 @@ export const updateUserProfile = (payload) => apiClient.put('/api/auth/profile',
 
 /** Logout (clears session on server). */
 export const logoutUser = () => apiClient.post('/api/auth/logout');
+
+// ---------------------------------------------------------------------------
+// Billing / plans (server owns prices, amounts and site limits)
+// ---------------------------------------------------------------------------
+
+/** Plan catalogue with server-computed charge amounts and checkout mode. */
+export const fetchPlans = () => apiClient.get('/api/billing/plans');
+
+/** Current user's effective plan, site limit and sites used. */
+export const fetchPlanState = () => apiClient.get('/api/billing/me');
+
+/** Activate the Free plan (no payment). */
+export const selectFreePlan = () => apiClient.post('/api/billing/free', {});
+
+/** Create a Razorpay order for a paid plan; only the plan ID is sent. */
+export const createPlanOrder = (planId) => apiClient.post('/api/billing/orders', { planId });
+
+/** Verify a Razorpay Checkout payment and activate the plan. */
+export const verifyPlanPayment = (payload) => apiClient.post('/api/billing/verify', payload);

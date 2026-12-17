@@ -233,7 +233,7 @@ export default function LiveMonitor() {
           setError(deleteError instanceof ApiError ? deleteError.message || 'Failed to delete schedule.' : 'Failed to delete schedule.');
         }
       }
-    }, 8000);
+    }, 5000);
     pendingDeletes.current.set(id, pending);
     setUndoItems((current) => [...current.filter((item) => item.id !== id), { id, name: monitor.name || 'Unknown Monitor' }]);
   };

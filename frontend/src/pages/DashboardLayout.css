@@ -133,11 +133,30 @@ body {
 }
 
 .dashboard-header .dashboard-brand-logo {
-  width: 48px;
-  height: 48px;
-  object-fit: contain;
   flex-shrink: 0;
   display: block;
+  background: transparent !important;
+  background-color: transparent !important;
+  border: none !important;
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+.dashboard-header .dashboard-brand-logo img {
+  width: auto;
+  height: 48px;
+  object-fit: contain;
+  display: block;
+  flex-shrink: 0;
+  background: transparent !important;
+  background-color: transparent !important;
+  border: none !important;
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+.dashboard[data-theme="dark"] .dashboard-brand-logo img {
+  filter: brightness(1.5) contrast(1.15) drop-shadow(0 0 1px rgba(255, 255, 255, 0.3));
 }
 
 .dashboard-header .dashboard-brand-name {

@@ -7,10 +7,15 @@ import EditProfile from './pages/EditProfile';
 import ActiveSchedules from './pages/ActiveSchedules';
 import History from './pages/History';
 import AlertConfig from './pages/AlertConfig';
+import Billing from './pages/Billing';
 import ProtectedRoute from './components/ProtectedRoute';
 import { AuthContextProvider } from './context/AuthContext';
+import { useAuth } from './context/AuthContext';
+import LandingPage from './pages/LandingPage';
 
-export default function App() {
+function AppContent() {
+  const { isAuthenticated } = useAuth();
+  // fixed
   return (
     <AuthContextProvider>
       <BrowserRouter
@@ -23,12 +28,14 @@ export default function App() {
           <Route path="/login" element={<Login />} />
           <Route
             path="/"
-            element={
+            element={isAuthenticated ? (
               <ProtectedRoute>
-                <Navigate to="/dashboard" replace />
+                <DashboardLayout />
               </ProtectedRoute>
-            }
-          />
+            ): (
+              <LandingPage />
+            )
+          } />
           <Route
             path="dashboard"
             element={
@@ -43,11 +50,18 @@ export default function App() {
             <Route path="active-schedules" element={<ActiveSchedules />} />
             <Route path="history" element={<History />} />
             <Route path="alert-config" element={<AlertConfig />} />
-            <Route path="*" element={<Navigate to="/dashboard" replace />} />
+            <Route path="billing" element={<Billing />} />
           </Route>
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>
       </BrowserRouter>
+    </AuthContextProvider>
+  );
+}
+export default function App() {
+  return (
+    <AuthContextProvider>
+      <AppContent />
     </AuthContextProvider>
   );
 }

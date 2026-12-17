@@ -1,4 +1,3 @@
-const schedule = require('node-schedule');
 const ScanResult = require('../models/ScanResult');
 const EmailLog = require('../models/EmailLog');
 const Target = require('../models/Target');
@@ -13,12 +12,8 @@ const { sendAlert, recordEmailEvent, sendConfiguredNotification, notificationRec
 const logger = createLogger('scheduler');
 const isValidEmail = (value) => typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
 
-let scheduledJob = null;
 let isRunning = false;
 const pendingTargetScans = new Set();
-
-const stateCache = new Map();
-const runtimeKey = (url, userId) => JSON.stringify([userId ? String(userId) : '', String(url)]);
 
 const FREQUENCY_MINUTES = {
   'Every 15 Mins': 15,
@@ -29,12 +24,11 @@ const FREQUENCY_MINUTES = {
   Daily: 1440,
 };
 
-const DEFAULT_FREQUENCY_MINUTES = 1440; // Daily
+const DEFAULT_FREQUENCY_MINUTES = 1440;
 
 const parseScheduleTime = (scheduleTime = '00:00') => {
   const time = String(scheduleTime).trim();
 
-  // 24-hour format: HH:MM (e.g., "00:00", "14:30")
   const match24 = time.match(/^(\d{1,2}):(\d{2})$/);
   if (match24) {
     return {
@@ -43,7 +37,6 @@ const parseScheduleTime = (scheduleTime = '00:00') => {
     };
   }
 
-  // 12-hour format with AM/PM: H:00 AM/PM (e.g., "12:00 AM", "1:00 PM")
   const match12 = time.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
   if (match12) {
     let hour = parseInt(match12[1], 10);
@@ -57,40 +50,52 @@ const parseScheduleTime = (scheduleTime = '00:00') => {
   return { hour: 0, minute: 0 };
 };
 
-const isTargetDue = (target, now) => {
-  const last = stateCache.get(runtimeKey(target.url, target.userId));
-  const lastScanTime = last ? new Date(last.timestamp) : null;
+const computeNextDue = (target, from = new Date()) => {
+  const frequency = target.frequency || '';
+  const scheduleTime = target.scheduleTime || '00:00';
+  const intervalMinutes = FREQUENCY_MINUTES[frequency] !== undefined
+    ? FREQUENCY_MINUTES[frequency]
+    : DEFAULT_FREQUENCY_MINUTES;
+  const { hour, minute } = parseScheduleTime(scheduleTime);
 
-  // Never scanned before: always due on first run.
-  if (!lastScanTime) return true;
+  const base = new Date(from);
+  base.setHours(hour, minute, 0, 0);
 
-  const schedules = Array.isArray(target.targetScopes) && target.targetScopes.length
-    ? target.targetScopes
-    : [target];
-  return schedules.some((scope) => {
-    const intervalMinutes = FREQUENCY_MINUTES[scope.frequency || target.frequency] !== undefined
-      ? FREQUENCY_MINUTES[scope.frequency || target.frequency]
-      : DEFAULT_FREQUENCY_MINUTES;
-    const { hour, minute } = parseScheduleTime(scope.scheduleTime || target.scheduleTime);
-    let nextDue = new Date(lastScanTime.getTime() + intervalMinutes * 60 * 1000);
+  const daysInterval = Math.floor(intervalMinutes / 1440);
 
-    // Any matching schedule becoming due makes the shared URL due for one check.
-    const todayScheduled = new Date(now);
-    todayScheduled.setHours(hour, minute, 0, 0);
-    if (nextDue < todayScheduled) nextDue = todayScheduled;
-    return now >= nextDue;
-  });
+  if (daysInterval >= 1) {
+    if (base <= from) {
+      base.setDate(base.getDate() + daysInterval);
+    }
+    return base;
+  }
+
+  const baseTime = base.getTime();
+  const intervalMs = intervalMinutes * 60 * 1000;
+  let nextDue = new Date(Math.ceil((from.getTime() - baseTime) / intervalMs) * intervalMs + baseTime);
+  if (nextDue < base) {
+    nextDue = new Date(baseTime);
+  }
+  if (nextDue <= from) {
+    nextDue = new Date(nextDue.getTime() + intervalMs);
+  }
+  return nextDue;
 };
 
-// Cooldown to prevent threshold-alert spam while still re-alerting at/above threshold.
+const isTargetDue = (target, now) => {
+  if (!target.nextRunAt) return true;
+  return now >= new Date(target.nextRunAt);
+};
+
 const ALERT_THRESHOLD_COOLDOWN_MS = 15 * 60 * 1000;
 const thresholdAlertTimestamps = new Map();
 const thresholdDeliveryReceipts = new Map();
 
+const runtimeKey = (url, userId) => JSON.stringify([userId ? String(userId) : '', String(url)]);
+
 const clearTargetRuntimeState = ({ id, url, userId } = {}) => {
   if (url) {
     const key = runtimeKey(url, userId);
-    stateCache.delete(key);
     thresholdAlertTimestamps.delete(key);
     thresholdDeliveryReceipts.delete(key);
   }
@@ -99,32 +104,24 @@ const clearTargetRuntimeState = ({ id, url, userId } = {}) => {
   }
 };
 
-const pickNewer = (a, b) => {
-  if (!a) return b;
-  if (!b) return a;
-  const aTime = new Date(a.timestamp || 0).getTime();
-  const bTime = new Date(b.timestamp || 0).getTime();
-  return aTime >= bTime ? a : b;
-};
-
 const getPreviousState = async (url, userId) => {
   if (isDbConnected()) {
     try {
       const doc = await ScanResult.getLastResult(url, userId);
-      return pickNewer(doc, stateCache.get(runtimeKey(url, userId)));
+      return doc;
     } catch (error) {
       logger.warn(
-        `Could not read previous state for ${url} from MongoDB (${error.message}); using in-memory state.`
+        `Could not read previous state for ${url} from MongoDB (${error.message})`
       );
     }
   }
-  return stateCache.get(runtimeKey(url, userId)) || null;
+  return null;
 };
 
 const computeConsecutiveFailures = (previousState, status) => {
   if (!previousState) return status === 'down' ? 1 : 0;
   if (status === 'down') return (previousState.consecutiveFailures || 0) + 1;
-  return 0; 
+  return 0;
 };
 
 const determineAlertType = (
@@ -136,13 +133,13 @@ const determineAlertType = (
   const wasUp = !previousResult || previousResult.status === 'up';
   const isDown = result.status === 'down';
 
-    if (wasUp && isDown) return 'down';
-    if (!wasUp && !isDown) return 'recovery';
-      if (isDown && consecutiveFailures >= threshold) return 'threshold';
+  if (wasUp && isDown) return 'down';
+  if (!wasUp && !isDown) return 'recovery';
+  if (isDown && consecutiveFailures >= threshold) return 'threshold';
   return null;
 };
 
-const persistResult = async (result, consecutiveFailures) => {
+const persistResult = async (result, consecutiveFailures, triggerSource = 'scheduled') => {
   if (!isDbConnected()) {
     logger.warn(
       'MongoDB is unavailable; skipping persistence for this result. Alerts are still delivered.'
@@ -159,6 +156,9 @@ const persistResult = async (result, consecutiveFailures) => {
       error: result.error,
       consecutiveFailures,
       userId: result.userId || null,
+      targetId: result.targetId || null,
+      scheduledAt: result.scheduledAt || new Date(),
+      triggerSource,
     });
     await scanDoc.save();
     return scanDoc;
@@ -166,7 +166,6 @@ const persistResult = async (result, consecutiveFailures) => {
     logger.warn(
       `Could not persist scan result for ${result.url}: ${error.message}`
     );
-    // Record a history-visible error entry when DB is connected.
     if (isDbConnected()) {
       try {
         await EmailLog.create({
@@ -191,6 +190,18 @@ const persistResult = async (result, consecutiveFailures) => {
   }
 };
 
+const updateTargetRunTimes = async (targetId, lastRunAt, nextRunAt) => {
+  if (!isDbConnected() || !targetId) return;
+  try {
+    await Target.findByIdAndUpdate(targetId, {
+      lastRunAt,
+      nextRunAt,
+    }).exec();
+  } catch (error) {
+    logger.warn(`Could not update run times for target ${targetId}: ${error.message}`);
+  }
+};
+
 const runScanCycle = async (config, options = {}) => {
   const { manual = false, targetId = null } = options;
 
@@ -206,8 +217,6 @@ const runScanCycle = async (config, options = {}) => {
     let csvTargets = [];
     let csvError = null;
 
-    // New target checks bypass the optional CSV fetch so a slow CSV source
-    // cannot delay the first status result for a just-created schedule.
     if (!targetId && (!config.googleSheet || !config.googleSheet.csvUrl)) {
       logger.warn(
         'GOOGLE_SHEET_CSV_URL is not configured. The cycle will continue with database targets only.'
@@ -219,7 +228,6 @@ const runScanCycle = async (config, options = {}) => {
       } catch (error) {
         csvError = error.message;
         logger.error(`Could not fetch targets from the CSV: ${csvError}`);
-        // Record a history-visible error entry when DB is connected.
         if (isDbConnected()) {
           try {
             await EmailLog.create({
@@ -242,7 +250,6 @@ const runScanCycle = async (config, options = {}) => {
       }
     }
 
-    // --- Fetch active targets from the Target/Schedule database collection ---
     let dbTargets = [];
     let alertConfigs = new Map();
     try {
@@ -274,15 +281,14 @@ const runScanCycle = async (config, options = {}) => {
         userId: t.userId || null,
         ownerEmail: ownerEmails.get(String(t.userId || '')) || '',
         targetId: String(t._id),
+        nextRunAt: t.nextRunAt,
+        lastRunAt: t.lastRunAt,
       }));
       logger.info(`Fetched ${dbTargets.length} active target(s) from database.`);
     } catch (error) {
       logger.warn(`Could not fetch active targets from database: ${error.message}`);
     }
 
-    // --- Combine CSV and database targets, deduplicating by URL ---
-    // Group duplicate URLs only within the same owner so selected schedule
-    // matching and alert settings remain isolated across users.
     const allTargets = [...csvTargets, ...dbTargets];
     const uniqueTargetsByScope = new Map();
     for (const target of allTargets) {
@@ -323,6 +329,11 @@ const runScanCycle = async (config, options = {}) => {
       ? uniqueTargets
       : uniqueTargets.filter((t) => isTargetDue(t, now));
 
+    if (targets.length === 0) {
+      logger.info('No targets due for scan at this time.');
+      return;
+    }
+
     const results = await checkTargets(targets, {
       timeoutMs: config.scan.timeoutMs,
       maxRetries: targetId ? 0 : config.scan.maxRetries,
@@ -335,7 +346,7 @@ const runScanCycle = async (config, options = {}) => {
       ? configuredThreshold
       : 3;
 
-        for (const result of results) {
+    for (const result of results) {
       try {
         const previousResult = await getPreviousState(result.url, result.userId);
         const consecutiveFailures = computeConsecutiveFailures(
@@ -343,18 +354,22 @@ const runScanCycle = async (config, options = {}) => {
           result.status
         );
 
-        const persistedResult = await persistResult(result, consecutiveFailures);
+        const triggerSource = manual ? (targetId ? 'initial' : 'manual') : 'scheduled';
+        const scheduledAt = result.scheduledAt || now;
+        const resultWithMeta = { ...result, scheduledAt, triggerSource };
+
+        const persistedResult = await persistResult(resultWithMeta, consecutiveFailures, triggerSource);
         if (!persistedResult) {
           logger.warn(`Skipping notifications for ${result.url}: scan state was not persisted, so transition delivery cannot be made restart-safe.`);
           continue;
         }
 
+        if (result.targetId) {
+          const nextRunAt = computeNextDue(result, scheduledAt);
+          await updateTargetRunTimes(result.targetId, scheduledAt, nextRunAt);
+        }
+
         const stateKey = runtimeKey(result.url, result.userId);
-        stateCache.set(stateKey, {
-          status: result.status,
-          consecutiveFailures,
-          timestamp: new Date(),
-        });
         if (result.status === 'up') {
           thresholdAlertTimestamps.delete(stateKey);
           thresholdDeliveryReceipts.delete(stateKey);
@@ -429,8 +444,6 @@ const runScanCycle = async (config, options = {}) => {
               const errorMessage = error?.message || 'Unknown notification error';
               logger.error(`Configured notification failed for ${result.name || result.url}: ${errorMessage}`);
               if (!error?.emailEventRecorded) {
-                // Avoid recording a conflicting 'failed' EmailLog when email was already
-                // delivered and logged as 'sent' but a later channel (Slack/webhook) failed.
                 const alreadySent = await EmailLog.findOne({
                   scanResultId: persistedResult._id,
                   userId: result.userId || null,
@@ -523,7 +536,7 @@ const runScanCycle = async (config, options = {}) => {
           }
         }
       } catch (error) {
-                logger.error(
+        logger.error(
           `Error while processing ${result.url}: ${error.message}`
         );
       }
@@ -549,48 +562,66 @@ const runScanCycle = async (config, options = {}) => {
 };
 
 const startScheduler = (config) => {
-  if (scheduledJob) {
-    logger.warn('Scheduler already running.');
-    return scheduledJob;
-  }
+  logger.info('Starting per-schedule scheduler (no global cron)...');
 
-  if (!config.googleSheet || !config.googleSheet.csvUrl) {
-    logger.error(
-      'GOOGLE_SHEET_CSV_URL is not configured. The scheduler will start but every cycle will be skipped until it is set.'
-    );
-  }
-  if (!config.smtp || !config.smtp.user || !config.smtp.pass) {
-    logger.warn(
-      'SMTP_USER / SMTP_PASS are not configured. Email alerts are disabled until they are set.'
-    );
-  }
+  const scheduleNextRun = async () => {
+    if (!isDbConnected()) {
+      logger.warn('Database not connected; retrying scheduler in 60s');
+      setTimeout(scheduleNextRun, 60000);
+      return;
+    }
 
-    runScanCycle(config);
+    try {
+      const targets = await Target.find({ active: true, nextRunAt: { $ne: null } })
+        .select('_id nextRunAt')
+        .lean();
 
-  scheduledJob = schedule.scheduleJob(
-    config.scan.intervalCron,
-    () => runScanCycle(config)
-  );
+      if (targets.length === 0) {
+        logger.info('No active targets with nextRunAt; checking again in 60s');
+        setTimeout(scheduleNextRun, 60000);
+        return;
+      }
 
-  if (!scheduledJob) {
-    logger.error(
-      `Invalid cron expression "${config.scan.intervalCron}". The scheduler was not started.`
-    );
-    return null;
-  }
+      const now = new Date();
+      const dueTargets = targets.filter(t => t.nextRunAt && new Date(t.nextRunAt) <= now);
 
-  logger.info(
-    `Scheduler started with cron: ${config.scan.intervalCron}`
-  );
-  return scheduledJob;
+      if (dueTargets.length > 0) {
+        logger.info(`${dueTargets.length} target(s) due for scan`);
+        for (const target of dueTargets) {
+          if (!isRunning) {
+            await runScanCycle(config, { targetId: target._id.toString() });
+          } else {
+            pendingTargetScans.add(target._id.toString());
+          }
+        }
+      }
+
+      const futureTargets = targets
+        .filter(t => t.nextRunAt && new Date(t.nextRunAt) > now)
+        .sort((a, b) => new Date(a.nextRunAt) - new Date(b.nextRunAt));
+
+      let nextCheckDelay = 60000;
+      if (futureTargets.length > 0) {
+        const nextDue = new Date(futureTargets[0].nextRunAt).getTime();
+        nextCheckDelay = Math.max(1000, nextDue - Date.now() + 1000);
+        nextCheckDelay = Math.min(nextCheckDelay, 3600000);
+      }
+
+      setTimeout(scheduleNextRun, nextCheckDelay);
+    } catch (error) {
+      logger.error(`Scheduler error: ${error.message}`);
+      setTimeout(scheduleNextRun, 60000);
+    }
+  };
+
+  runScanCycle(config);
+  setTimeout(scheduleNextRun, 5000);
+
+  return { cancel: () => {} };
 };
 
 const stopScheduler = () => {
-  if (scheduledJob) {
-    scheduledJob.cancel();
-    scheduledJob = null;
-    logger.info('Scheduler stopped.');
-  }
+  logger.info('Scheduler stopped (no global job to cancel).');
 };
 
 const triggerManualScan = (config) => {
@@ -615,5 +646,8 @@ module.exports = {
   determineAlertType,
   computeConsecutiveFailures,
   isRunning: () => isRunning,
-  getStateCache: () => stateCache,
+  computeNextDue,
+  parseScheduleTime,
+  FREQUENCY_MINUTES,
+  DEFAULT_FREQUENCY_MINUTES,
 };

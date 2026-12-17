@@ -338,6 +338,64 @@ const sendConfirmation = async (smtpConfig, toEmail, target) => {
   }
 };
 
+const OTP_EXPIRY_MINUTES = 10;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_LOCKOUT_MINUTES = 15;
+const OTP_RESEND_COOLDOWN_SECONDS = 60;
+
+const generateOtp = () => {
+  const code = Math.floor(100000 + Math.random() * 900000).toString();
+  return code;
+};
+
+const hashOtp = (code) => {
+  const crypto = require('node:crypto');
+  return crypto.createHash('sha256').update(String(code)).digest('hex');
+};
+
+const sendOtpEmail = async (smtpConfig, toEmail, otpCode) => {
+  console.log(
+    `[email-debug] sendOtpEmail START | to=${toEmail}`
+  );
+
+  const recipients = parseRecipients(toEmail);
+  if (recipients.length === 0) {
+    const error = new Error('No valid recipient email for OTP.');
+    logger.info(`OTP email skipped: no valid recipient ${toEmail}.`);
+    throw error;
+  }
+  if (!smtpConfig.from) {
+    const error = new Error('No alert sender configured. Set ALERT_FROM.');
+    logger.error(`OTP email failed: ${error.message}`);
+    throw error;
+  }
+
+  const tx = getTransporter(smtpConfig);
+
+  const subject = `[Web Schedule Topper] Your OTP verification code`;
+  const html = `
+    <h2>OTP Verification</h2>
+    <p>You requested to set an Alter Email for uptime alert notifications.</p>
+    <p style="font-size:24px; font-weight:bold; letter-spacing:4px; background:#f3f4f6; padding:12px; display:inline-block; border-radius:6px;">${escapeHtml(otpCode)}</p>
+    <p>This code expires in ${OTP_EXPIRY_MINUTES} minutes. Do not share it with anyone.</p>
+    <p style="margin-top:20px; color:#666; font-size:12px;">Sent by Web Schedule Topper. Do not reply to this email.</p>
+  `;
+
+  try {
+    await tx.sendMail({
+      from: smtpConfig.from,
+      to: recipients,
+      subject,
+      html,
+    });
+    logger.info(`OTP email sent to ${recipients.length} recipient(s).`);
+    return true;
+  } catch (sendError) {
+    logger.error(`Failed to send OTP email to ${toEmail}: ${sendError.message}`);
+    throw sendError;
+  }
+};
+
 const sendConfiguredNotification = async (settings, target, type = 'test', options = {}) => {
   const message = { type, target: target || { name: 'Notification test', url: 'https://example.com' }, result: { status: type === 'recovery' ? 'up' : 'down', url: (target && target.url) || 'https://example.com', statusCode: null, responseTimeMs: null, error: type === 'test' ? 'Test notification' : null }, consecutiveFailures: 0 };
   const deliveries = [];
@@ -403,4 +461,11 @@ module.exports = {
   recordEmailEvent,
   sendConfiguredNotification,
   notificationReceiptKey,
+  sendOtpEmail,
+  generateOtp,
+  hashOtp,
+  OTP_EXPIRY_MINUTES,
+  OTP_MAX_ATTEMPTS,
+  OTP_LOCKOUT_MINUTES,
+  OTP_RESEND_COOLDOWN_SECONDS,
 };

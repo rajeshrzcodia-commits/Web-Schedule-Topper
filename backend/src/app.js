@@ -5,8 +5,10 @@ const morgan = require('morgan');
 const { config } = require('./config/env');
 const { createLogger } = require('./config/logger');
 const { apiKeyAuth } = require('./middleware/auth');
+const publicRoutes = require('./routes/public');
 const apiRoutes = require('./routes/api');
 const authRoutes = require('./routes/auth');
+const billingRoutes = require('./routes/billing');
 
 const logger = createLogger('app');
 
@@ -36,9 +38,12 @@ const morganFormat =
   config.nodeEnv === 'production' ? 'combined' : 'dev';
 app.use(morgan(morganFormat));
 
+app.use('/api/public', publicRoutes);
+
 app.use(apiKeyAuth);
 
 app.use('/api/auth', authRoutes);
+app.use('/api/billing', billingRoutes);
 app.use('/', apiRoutes);
 
 app.use((req, res) => {

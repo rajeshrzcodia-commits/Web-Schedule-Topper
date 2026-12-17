@@ -68,7 +68,6 @@ const config = {
   },
 
   scan: {
-    intervalCron: getString('SCAN_INTERVAL_CRON'),
     timeoutMs: getNumber('SCAN_TIMEOUT_MS'),
     maxRetries: getNumber('MAX_RETRIES'),
     consecutiveFailureThreshold: getPositiveInteger('CONSECUTIVE_FAILURES_THRESHOLD', 3),
@@ -89,6 +88,36 @@ const config = {
     privateKeyPath: getString('ECOMM_PRIVATE_KEY_PATH'),
     privateKeyEnv: getString('ECOMM_PRIVATE_KEY'),
   },
+
+  razorpay: (() => {
+    const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+    const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+    if (!keyId || !keySecret) {
+      console.warn('[env] Warning: RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET are not set; paid plan checkout is disabled.');
+    }
+    const rawCurrency = (process.env.RAZORPAY_CURRENCY || 'INR').trim().toUpperCase();
+    const currency = ['INR', 'USD'].includes(rawCurrency) ? rawCurrency : 'INR';
+    if (currency !== rawCurrency) {
+      console.warn(`[env] Warning: RAZORPAY_CURRENCY must be INR or USD; defaulting to INR.`);
+    }
+    const DEFAULT_USD_INR_RATE = 85;
+    const rawRate = process.env.RAZORPAY_USD_INR_RATE;
+    let usdInrRate = Number(rawRate);
+    if (!rawRate || !Number.isFinite(usdInrRate) || usdInrRate <= 0) {
+      if (currency === 'INR') {
+        console.warn(`[env] Warning: RAZORPAY_USD_INR_RATE is not set or invalid; using fixed rate ${DEFAULT_USD_INR_RATE}.`);
+      }
+      usdInrRate = DEFAULT_USD_INR_RATE;
+    }
+    return {
+      keyId,
+      keySecret,
+      enabled: Boolean(keyId && keySecret),
+      testMode: keyId.startsWith('rzp_test_'),
+      currency,
+      usdInrRate,
+    };
+  })(),
 };
 
 // Production guard: API_KEY is required to protect API routes when running in production.

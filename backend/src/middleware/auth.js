@@ -4,7 +4,7 @@ const { createLogger } = require('../config/logger');
 
 const logger = createLogger('auth');
 
-const PUBLIC_PATHS = new Set(['/health', '/health/live']);
+const PUBLIC_PATHS = new Set(['/health', '/health/live', '/api/public']);
 
 // Exempt all auth routes from the global API-key check so local login/register
 // and Google Sign-In work without requiring x-api-key.
@@ -29,7 +29,7 @@ const apiKeyAuth = (req, res, next) => {
   if (req.path.startsWith(AUTH_PATH_PREFIX)) return next();
 
   if (!config.apiKey) return next();
-  if (PUBLIC_PATHS.has(req.path)) return next();
+  if (req.path.startsWith('/api/public')) return next();
 
   const provided = req.get('x-api-key') || req.query.api_key;
   if (provided && safeCompare(provided, config.apiKey)) return next();

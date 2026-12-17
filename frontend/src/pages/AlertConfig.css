@@ -411,3 +411,213 @@
     justify-content: center;
   }
 }
+
+/* Alter Email OTP verification UI */
+.alertconfig-otp-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.alertconfig-otp-group .alertconfig-field-input.alertconfig-otp-input {
+  max-width: 120px;
+  text-align: center;
+  letter-spacing: 2px;
+}
+
+.alertconfig-btn-alter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 14px;
+  background: var(--card, #FFFFFF);
+  border: 1px solid var(--border, #E5E7EB);
+  border-radius: 10px;
+  color: var(--ink, #111827);
+  font-family: 'Gilroy', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
+    Roboto, 'Helvetica Neue', Arial, sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.2s ease, border-color 0.2s ease;
+}
+
+.alertconfig-btn-alter:hover:not(:disabled) {
+  background: var(--surface-hover, #F1F3F5);
+  border-color: var(--brand, #127854);
+}
+
+.alertconfig-btn-alter:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+  background: var(--card, #FFFFFF);
+  border-color: var(--border, #E5E7EB);
+  color: var(--muted, #6B7280);
+}
+
+.alertconfig-btn-resend {
+  font-size: 12px;
+  padding: 0 10px;
+}
+
+.alertconfig-otp-error {
+  color: #DC2626;
+  font-size: 12px;
+  margin: 0;
+}
+
+.alertconfig-otp-success {
+  color: #16A34A;
+  font-size: 12px;
+  margin: 0;
+}
+
+.alertconfig-otp-verified {
+  color: #16A34A;
+  font-size: 12px;
+  font-weight: 600;
+  margin: 0;
+}
+
+@media (max-width: 768px) {
+  .alertconfig-otp-group .alertconfig-field-input.alertconfig-otp-input {
+    max-width: 100%;
+  }
+}
+
+/* OTP Boxes Component */
+.alertconfig-otp-label {
+  font-family: 'Gilroy', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
+    Roboto, 'Helvetica Neue', Arial, sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink, #111827);
+  margin: 0 0 8px 0;
+}
+
+.alertconfig-otp-boxes-row {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-start;
+}
+
+.alertconfig-otp-box {
+  width: 48px;
+  height: 48px;
+  border: 2px solid var(--border, #E5E7EB);
+  border-radius: 10px;
+  background: var(--card, #FFFFFF);
+  color: var(--ink, #111827);
+  font-family: 'Gilroy', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
+    Roboto, 'Helvetica Neue', Arial, sans-serif;
+  font-size: 20px;
+  font-weight: 700;
+  text-align: center;
+  line-height: 1;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+  box-sizing: border-box;
+}
+
+.alertconfig-otp-box::placeholder {
+  color: var(--muted, #6B7280);
+  opacity: 0.5;
+}
+
+.alertconfig-otp-box:hover:not(:disabled) {
+  border-color: var(--brand, #127854);
+}
+
+.alertconfig-otp-box:focus {
+  border-color: var(--brand, #127854);
+  box-shadow: 0 0 0 3px var(--focus, rgba(18, 120, 84, 0.25));
+  z-index: 1;
+}
+
+.alertconfig-otp-box-filled {
+  border-color: var(--brand, #127854);
+  background: var(--copper-tint, rgba(217, 138, 78, 0.1));
+}
+
+.alertconfig-otp-box-error {
+  border-color: #DC2626;
+}
+
+.alertconfig-otp-box-error:focus {
+  border-color: #DC2626;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.25);
+}
+
+.alertconfig-otp-box:disabled {
+  background: var(--surface-muted, #F3F4F6);
+  color: var(--muted, #6B7280);
+  cursor: not-allowed;
+  border-color: var(--border, #E5E7EB);
+}
+
+.alertconfig-otp-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+[data-theme="dark"] .alertconfig-otp-box {
+  background: var(--card, #1F2937);
+  border-color: var(--border, #374151);
+  color: var(--ink, #F9FAFB);
+}
+
+[data-theme="dark"] .alertconfig-otp-box:hover:not(:disabled) {
+  border-color: var(--brand, #34D399);
+}
+
+[data-theme="dark"] .alertconfig-otp-box:focus {
+  border-color: var(--brand, #34D399);
+  box-shadow: 0 0 0 3px var(--focus, rgba(52, 211, 153, 0.3));
+}
+
+[data-theme="dark"] .alertconfig-otp-box-filled {
+  border-color: var(--brand, #34D399);
+  background: var(--copper-tint, rgba(217, 138, 78, 0.15));
+}
+
+[data-theme="dark"] .alertconfig-otp-box-error {
+  border-color: #FCA5A5;
+}
+
+[data-theme="dark"] .alertconfig-otp-box-error:focus {
+  border-color: #FCA5A5;
+  box-shadow: 0 0 0 3px rgba(252, 165, 165, 0.3);
+}
+
+[data-theme="dark"] .alertconfig-otp-box:disabled {
+  background: var(--surface-muted, #374151);
+  color: var(--muted, #9CA3AF);
+  border-color: var(--border, #374151);
+}
+
+@media (max-width: 480px) {
+  .alertconfig-otp-boxes-row {
+    gap: 6px;
+  }
+
+  .alertconfig-otp-box {
+    width: 42px;
+    height: 42px;
+    font-size: 18px;
+  }
+
+  .alertconfig-otp-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .alertconfig-otp-actions .alertconfig-btn-alter {
+    width: 100%;
+    justify-content: center;
+  }
+}

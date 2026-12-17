@@ -42,6 +42,20 @@ const scanResultSchema = new mongoose.Schema(
       ref: 'User',
       index: true,
     },
+    targetId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Target',
+      index: true,
+    },
+    scheduledAt: {
+      type: Date,
+      index: true,
+    },
+    triggerSource: {
+      type: String,
+      enum: ['scheduled', 'manual', 'initial'],
+      default: 'scheduled',
+    },
   },
   {
     timestamps: { createdAt: 'timestamp', updatedAt: false },
@@ -49,6 +63,7 @@ const scanResultSchema = new mongoose.Schema(
 );
 
 scanResultSchema.index({ url: 1, timestamp: -1 });
+scanResultSchema.index({ targetId: 1, timestamp: -1 });
 
 const retentionSeconds = Math.max(1, config.scan.retentionDays) * 24 * 60 * 60;
 scanResultSchema.index(

@@ -87,6 +87,26 @@ const userSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    // Billing plan. Existing users without these fields are treated as Free / 3 sites.
+    // The effective plan (expiry-aware) is resolved by config/plans.getEffectivePlan.
+    plan: {
+      type: String,
+      enum: ['free', 'starter', 'pro', 'scale'],
+      default: 'free',
+    },
+    siteLimit: {
+      type: Number,
+      default: 3,
+      min: 0,
+    },
+    planActivatedAt: {
+      type: Date,
+      default: null,
+    },
+    planExpiresAt: {
+      type: Date,
+      default: null,
+    },
   },
   {
     timestamps: { createdAt: 'createdAt', updatedAt: 'updatedAt' },

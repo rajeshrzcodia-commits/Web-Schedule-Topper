@@ -80,10 +80,10 @@ export default function History() {
       setIsLogHistoryLoading(false);
       return undefined;
     }
-    if (!openLog.targetUrl) {
+    if (!openLog.targetUrl && !openLog.targetId) {
       setLogHistory([]);
       setLogHistoryCount(0);
-      setLogHistoryError('No target URL is available for this scan.');
+      setLogHistoryError('No target URL or ID is available for this scan.');
       setIsLogHistoryLoading(false);
       return undefined;
     }
@@ -97,22 +97,33 @@ export default function History() {
         let skip = 0;
         let count = 0;
         const records = [];
+        const fetchParams = { limit: pageSize, skip, recordType: 'scan' };
+        if (openLog.targetId) {
+          fetchParams.targetId = openLog.targetId;
+        } else {
+          fetchParams.targetUrl = openLog.targetUrl;
+        }
         do {
-          const data = await fetchHistory({ limit: pageSize, skip, recordType: 'scan', targetUrl: openLog.targetUrl });
+          const data = await fetchHistory(fetchParams);
           if (!active || requestId !== logHistoryRequestId.current) {return;}
           const entries = Array.isArray(data?.entries) ? data.entries : [];
           count = Number.isFinite(Number(data?.totalCount)) ? Number(data.totalCount) : records.length + entries.length;
           records.push(...entries);
           skip += entries.length;
+          fetchParams.skip = skip;
           if (!entries.length) {break;}
         } while (skip < count);
         const parsedRecords = records.map((record, index) => {
           const timestampMs = record.timestamp ? new Date(record.timestamp).getTime() : NaN;
+          const scheduledAtMs = record.scheduledAt ? new Date(record.scheduledAt).getTime() : NaN;
           const statusCode = record.statusCode == null || record.statusCode === '' ? null : Number(record.statusCode);
           const responseTimeMs = record.responseTimeMs == null || record.responseTimeMs === '' ? null : Number(record.responseTimeMs);
           return {
             id: record._id || `scan-${index}`,
             timestampMs: Number.isFinite(timestampMs) ? timestampMs : null,
+            scheduledAtMs: Number.isFinite(scheduledAtMs) ? scheduledAtMs : null,
+            triggerSource: typeof record.triggerSource === 'string' ? record.triggerSource : 'scheduled',
+            targetId: typeof record.targetId === 'string' ? record.targetId : null,
             status: typeof record.status === 'string' ? record.status : 'unknown',
             statusCode: Number.isFinite(statusCode) ? statusCode : null,
             responseTimeMs: Number.isFinite(responseTimeMs) && responseTimeMs >= 0 ? responseTimeMs : null,
@@ -199,9 +210,13 @@ export default function History() {
           id: r._id || `${r.recordType || 'history'}-${index}`,
           scheduleName: r.name || r.url || 'Unknown schedule',
           targetUrl: typeof r.url === 'string' ? r.url : '',
+          targetId: typeof r.targetId === 'string' ? r.targetId : null,
           status: r.status,
           timestamp: r.timestamp ? new Date(r.timestamp).toLocaleString() : '-',
           timestampMs: r.timestamp ? new Date(r.timestamp).getTime() : null,
+          scheduledAt: r.scheduledAt ? new Date(r.scheduledAt).toLocaleString() : null,
+          scheduledAtMs: r.scheduledAt ? new Date(r.scheduledAt).getTime() : null,
+          triggerSource: typeof r.triggerSource === 'string' ? r.triggerSource : 'scheduled',
           errorMessage: r.errorMessage || r.error || '',
           error: r.errorMessage || r.error || '',
           statusCode: r.statusCode ?? null,
@@ -260,7 +275,10 @@ export default function History() {
   const formatLog = (log) => [
     `Schedule: ${log.scheduleName ?? 'Unknown schedule'}`,
     `Target: ${log.targetUrl || 'N/A'}`,
+    `Target ID: ${log.targetId || 'N/A'}`,
     `Timestamp: ${log.timestamp ?? '-'}`,
+    `Scheduled At: ${log.scheduledAt ?? 'N/A'}`,
+    `Trigger: ${log.triggerSource ?? 'scheduled'}`,
     `Status: ${log.status || 'Unknown'}`,
     `HTTP status: ${log.statusCode ?? 'N/A'}`,
     `Response time: ${log.responseTimeMs == null ? 'N/A' : `${log.responseTimeMs} ms`}`,
@@ -499,30 +517,36 @@ export default function History() {
                   : isLogHistoryLoading ? <p className="history-log-message">Loading check history...</p>
                     : logHistory.length === 0 ? <p className="history-log-message">No check history is available for this target.</p>
                       : <ol className="history-log-list">
-                        {logHistory.map((record) => {
-                          const status = record.status.toLowerCase() === 'up' ? 'UP' : record.status.toLowerCase() === 'down' ? 'DOWN' : 'Unknown';
-                          const reason = status === 'DOWN' ? (record.errorMessage || (record.statusCode != null ? `HTTP ${record.statusCode}` : 'Check failed')) : status === 'UP' ? 'Check passed' : 'Status unavailable';
-                          const timestamp = new Date(record.timestampMs).toLocaleString();
-                          const isSelected = record.id === selectedLogCheckId;
-                          return <li key={record.id}>
-                            <button
-                              type="button"
-                              className={`history-log-item ${isSelected ? 'history-log-item-selected' : ''}`}
-                              aria-pressed={isSelected}
-                              aria-label={`Select ${status} check from ${timestamp}`}
-                              onClick={() => setSelectedLogCheckId(record.id)}
-                            >
-                              <div className="history-log-item-content">
-                                <div className="history-log-item-heading">
-                                  <strong className={`history-log-item-status history-log-item-status-${status.toLowerCase()}`}>{status}</strong>
-                                  <span>{timestamp}</span>
+                          {logHistory.map((record) => {
+                            const status = record.status.toLowerCase() === 'up' ? 'UP' : record.status.toLowerCase() === 'down' ? 'DOWN' : 'Unknown';
+                            const reason = status === 'DOWN' ? (record.errorMessage || (record.statusCode != null ? `HTTP ${record.statusCode}` : 'Check failed')) : status === 'UP' ? 'Check passed' : 'Status unavailable';
+                            const timestamp = new Date(record.timestampMs).toLocaleString();
+                            const scheduledAt = record.scheduledAtMs ? new Date(record.scheduledAtMs).toLocaleString() : timestamp;
+                            const triggerSource = record.triggerSource || 'scheduled';
+                            const isSelected = record.id === selectedLogCheckId;
+                            return <li key={record.id}>
+                              <button
+                                type="button"
+                                className={`history-log-item ${isSelected ? 'history-log-item-selected' : ''}`}
+                                aria-pressed={isSelected}
+                                aria-label={`Select ${status} check from ${timestamp}`}
+                                onClick={() => setSelectedLogCheckId(record.id)}
+                              >
+                                <div className="history-log-item-content">
+                                  <div className="history-log-item-heading">
+                                    <strong className={`history-log-item-status history-log-item-status-${status.toLowerCase()}`}>{status}</strong>
+                                    <span>{timestamp}</span>
+                                  </div>
+                                  <div className="history-log-item-meta">
+                                    <span>Scheduled: {scheduledAt}</span>
+                                    <span>Trigger: {triggerSource}</span>
+                                  </div>
+                                  <p>{reason}</p>
                                 </div>
-                                <p>{reason}</p>
-                              </div>
-                            </button>
-                          </li>;
-                        })}
-                      </ol>}
+                              </button>
+                            </li>;
+                          })}
+                        </ol>}
               </section>
               {!isLogHistoryLoading && selectedLogCheck && (
                 <div className="history-log-selected-details">
@@ -531,6 +555,8 @@ export default function History() {
                     <div className="history-log-selected-summary">
                       <span className={`history-log-status history-log-status-${selectedLogStatus.toLowerCase()}`}>{selectedLogStatus}</span>
                       <span>{new Date(selectedLogCheck.timestampMs).toLocaleString()}</span>
+                      {selectedLogCheck.scheduledAtMs && <span>Scheduled: {new Date(selectedLogCheck.scheduledAtMs).toLocaleString()}</span>}
+                      {selectedLogCheck.triggerSource && <span>Trigger: {selectedLogCheck.triggerSource}</span>}
                       {selectedLogCheck.statusCode != null && <span>HTTP {selectedLogCheck.statusCode}</span>}
                       {selectedLogCheck.responseTimeMs != null && <span>{selectedLogCheck.responseTimeMs} ms</span>}
                     </div>

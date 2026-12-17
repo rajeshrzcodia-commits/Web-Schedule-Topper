@@ -11,9 +11,20 @@ const { config } = require('../config/env');
 const { triggerManualScan, triggerTargetScan, clearTargetRuntimeState, isRunning } = require('../services/scheduler');
 const { validateTargetUrl } = require('../services/csvService');
 const { createLogger } = require('../config/logger');
-const { sendConfirmation, sendConfiguredNotification } = require('../services/emailService');
+const {
+  sendConfirmation,
+  sendConfiguredNotification,
+  sendOtpEmail,
+  generateOtp,
+  hashOtp,
+  OTP_EXPIRY_MINUTES,
+  OTP_MAX_ATTEMPTS,
+  OTP_LOCKOUT_MINUTES,
+  OTP_RESEND_COOLDOWN_SECONDS,
+} = require('../services/emailService');
 const { validateWebhookUrl } = require('../services/webhookSecurity');
 const { requireAuth } = require('../middleware/authMiddleware');
+const { getEffectivePlan } = require('../config/plans');
 
 const logger = createLogger('api');
 
@@ -119,9 +130,47 @@ router.put('/api/alert-config', requireAuth, async (req, res) => {
     const scheduleIds = req.body.applyTo === 'Selected Schedules' ? req.body.scheduleIds : [];
     const ownedCount = scheduleIds.length ? await Target.countDocuments({ _id: { $in: scheduleIds }, userId: req.user.id }) : 0;
     if (ownedCount !== scheduleIds.length) return sendError(res, 400, 'One or more selected schedules are invalid');
-    const values = { ...alertConfigDefaults(req.user.email || ''), ...req.body, alertEmail: typeof req.body.alertEmail === 'string' ? req.body.alertEmail.trim() : req.user.email || '', slackWebhook: typeof req.body.slackWebhook === 'string' ? req.body.slackWebhook.trim() : '', scheduleIds, failureThreshold: Number(req.body.failureThreshold), userId: req.user.id };
-    const saved = await AlertConfig.findOneAndUpdate({ userId: req.user.id }, values, { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }).lean();
-    res.json({ config: saved, message: 'Alert settings saved.' });
+
+    const userEmail = (req.user && req.user.email) || '';
+    const submittedAlertEmail = typeof req.body.alertEmail === 'string' ? req.body.alertEmail.trim() : '';
+    const submittedAlterEmail = typeof req.body.alterEmail === 'string' ? req.body.alterEmail.trim() : '';
+
+    // Determine the effective email used for alerts: alterEmail takes priority when set, else fallback to user email.
+    const effectiveEmail = submittedAlterEmail || submittedAlertEmail || userEmail;
+
+    const saved = await AlertConfig.findOne({ userId: req.user.id }).lean();
+
+    // If a non-default alter email is provided that differs from the logged-in user's email,
+    // it must be OTP-verified before saving.
+    if (submittedAlterEmail && submittedAlterEmail !== userEmail) {
+      if (!saved || !saved.alterEmailVerified || saved.alterEmail !== submittedAlterEmail) {
+        return sendError(res, 400, 'Alter Email must be verified with OTP before saving.');
+      }
+    }
+
+    // If the alter email is being changed to a different value, reset verification status.
+    let alterEmailVerified = saved ? Boolean(saved.alterEmailVerified) : false;
+    let otpReset = {};
+    if (saved && saved.alterEmail && saved.alterEmail !== submittedAlterEmail) {
+      alterEmailVerified = false;
+      otpReset = { otpCode: '', otpExpiry: null, otpAttempts: 0, otpLockedUntil: null, otpResendCooldownUntil: null };
+    }
+
+    const values = {
+      ...alertConfigDefaults(userEmail),
+      ...req.body,
+      alertEmail: effectiveEmail,
+      alterEmail: submittedAlterEmail,
+      alterEmailVerified,
+      slackWebhook: typeof req.body.slackWebhook === 'string' ? req.body.slackWebhook.trim() : '',
+      scheduleIds,
+      failureThreshold: Number(req.body.failureThreshold),
+      userId: req.user.id,
+      ...otpReset,
+    };
+
+    const savedConfig = await AlertConfig.findOneAndUpdate({ userId: req.user.id }, values, { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }).lean();
+    res.json({ config: savedConfig, message: 'Alert settings saved.' });
   } catch (error) {
     if (error instanceof mongoose.Error.ValidationError || error instanceof mongoose.Error.CastError) {
       logger.warn(`Rejected invalid alert configuration for user ${req.user.id}: ${error.message}`);
@@ -142,6 +191,203 @@ router.post('/api/alert-config/test', requireAuth, async (req, res) => {
   } catch (error) {
     logger.warn(`Alert configuration test delivery failed for user ${req.user.id}: ${error.message}`);
     sendError(res, 502, 'Test notification delivery failed. Check the alert configuration and try again.');
+  }
+});
+
+router.post('/api/alert-config/send-otp', requireAuth, async (req, res) => {
+  try {
+    const { email: alterEmail } = req.body || {};
+    if (typeof alterEmail !== 'string' || !alterEmail.trim()) {
+      return sendError(res, 400, 'A valid alter email is required.');
+    }
+    const trimmedEmail = alterEmail.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      return sendError(res, 400, 'Invalid email address.');
+    }
+
+    const saved = await AlertConfig.findOne({ userId: req.user.id }).lean();
+    if (!saved) {
+      return sendError(res, 404, 'Alert configuration not found. Save settings first.');
+    }
+
+    const now = new Date();
+    if (saved.otpLockedUntil && new Date(saved.otpLockedUntil) > now) {
+      return sendError(res, 429, `OTP attempts are locked. Try again after ${new Date(saved.otpLockedUntil).toLocaleTimeString()}.`);
+    }
+    if (saved.otpResendCooldownUntil && new Date(saved.otpResendCooldownUntil) > now) {
+      const remaining = Math.ceil((new Date(saved.otpResendCooldownUntil).getTime() - now.getTime()) / 1000);
+      return sendError(res, 429, `Please wait ${remaining} second(s) before requesting another OTP.`);
+    }
+
+    const otpCode = generateOtp();
+    const otpHash = hashOtp(otpCode);
+    const otpExpiry = new Date(now.getTime() + OTP_EXPIRY_MINUTES * 60 * 1000);
+    const otpResendCooldownUntil = new Date(now.getTime() + OTP_RESEND_COOLDOWN_SECONDS * 1000);
+
+    await AlertConfig.findOneAndUpdate({ userId: req.user.id }, {
+      alterEmail: trimmedEmail,
+      alterEmailVerified: false,
+      otpCode: otpHash,
+      otpExpiry,
+      otpAttempts: 0,
+      otpLockedUntil: null,
+      otpResendCooldownUntil,
+    }, { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true });
+
+    const smtpConfig = {
+      host: config.smtp.host,
+      port: config.smtp.port,
+      secure: config.smtp.secure,
+      user: config.smtp.user,
+      pass: config.smtp.pass,
+      from: config.smtp.from,
+      to: trimmedEmail,
+    };
+
+    try {
+      await sendOtpEmail(smtpConfig, trimmedEmail, otpCode);
+      res.json({ message: `OTP sent to ${trimmedEmail}.`, email: trimmedEmail, expiresInMinutes: OTP_EXPIRY_MINUTES });
+    } catch (mailError) {
+      logger.error(`Failed to send OTP email to ${trimmedEmail}: ${mailError.message}`);
+      await AlertConfig.findOneAndUpdate({ userId: req.user.id }, { otpCode: '', otpExpiry: null });
+      sendError(res, 502, 'Failed to send OTP email. Check SMTP configuration and try again.');
+    }
+  } catch (error) {
+    logger.error(`Send OTP failed for user ${req.user.id}: ${error.message}`);
+    sendError(res, 500, 'Unable to send OTP. Please try again.');
+  }
+});
+
+router.post('/api/alert-config/verify-otp', requireAuth, async (req, res) => {
+  try {
+    const { email: alterEmail, otp } = req.body || {};
+    if (typeof alterEmail !== 'string' || !alterEmail.trim()) {
+      return sendError(res, 400, 'A valid alter email is required.');
+    }
+    if (typeof otp !== 'string' || !/^\d{6}$/.test(otp.trim())) {
+      return sendError(res, 400, 'A valid 6-digit OTP is required.');
+    }
+
+    const trimmedEmail = alterEmail.trim();
+    const trimmedOtp = otp.trim();
+    const now = new Date();
+
+    const saved = await AlertConfig.findOne({ userId: req.user.id }).lean();
+    if (!saved) {
+      return sendError(res, 404, 'Alert configuration not found.');
+    }
+
+    if (saved.alterEmail !== trimmedEmail) {
+      return sendError(res, 400, 'The OTP does not match the entered alter email. Request a new OTP.');
+    }
+
+    if (saved.otpLockedUntil && new Date(saved.otpLockedUntil) > now) {
+      return sendError(res, 429, `OTP attempts are locked. Try again after ${new Date(saved.otpLockedUntil).toLocaleTimeString()}.`);
+    }
+
+    if (!saved.otpCode || !saved.otpExpiry || new Date(saved.otpExpiry) <= now) {
+      return sendError(res, 410, 'OTP has expired or is not available. Request a new OTP.');
+    }
+
+    const otpAttempts = Number(saved.otpAttempts || 0) + 1;
+    const updateValues = { otpAttempts };
+
+    const isMatch = saved.otpCode === hashOtp(trimmedOtp);
+    if (isMatch) {
+      updateValues.alterEmailVerified = true;
+      updateValues.otpCode = '';
+      updateValues.otpExpiry = null;
+      updateValues.otpAttempts = 0;
+      updateValues.otpLockedUntil = null;
+      await AlertConfig.findOneAndUpdate({ userId: req.user.id }, updateValues, { new: true, runValidators: true });
+      return res.json({ message: 'Alter Email verified successfully.', email: trimmedEmail, verified: true });
+    }
+
+    if (otpAttempts >= OTP_MAX_ATTEMPTS) {
+      updateValues.otpLockedUntil = new Date(now.getTime() + OTP_LOCKOUT_MINUTES * 60 * 1000);
+      updateValues.otpCode = '';
+      updateValues.otpExpiry = null;
+      await AlertConfig.findOneAndUpdate({ userId: req.user.id }, updateValues, { new: true, runValidators: true });
+      return sendError(res, 429, `Too many failed OTP attempts. Locked for ${OTP_LOCKOUT_MINUTES} minutes.`);
+    }
+
+    await AlertConfig.findOneAndUpdate({ userId: req.user.id }, updateValues, { new: true, runValidators: true });
+    const remaining = OTP_MAX_ATTEMPTS - otpAttempts;
+    return sendError(res, 400, `Invalid OTP. ${remaining} attempt(s) remaining.`);
+  } catch (error) {
+    logger.error(`Verify OTP failed for user ${req.user.id}: ${error.message}`);
+    sendError(res, 500, 'Unable to verify OTP. Please try again.');
+  }
+});
+
+router.post('/api/alert-config/resend-otp', requireAuth, async (req, res) => {
+  try {
+    const { email: alterEmail } = req.body || {};
+    if (typeof alterEmail !== 'string' || !alterEmail.trim()) {
+      return sendError(res, 400, 'A valid alter email is required.');
+    }
+    const trimmedEmail = alterEmail.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      return sendError(res, 400, 'Invalid email address.');
+    }
+
+    const now = new Date();
+    const saved = await AlertConfig.findOne({ userId: req.user.id }).lean();
+    if (!saved) {
+      return sendError(res, 404, 'Alert configuration not found.');
+    }
+
+    if (saved.alterEmail !== trimmedEmail) {
+      return sendError(res, 400, 'No OTP request found for this email. Request a new OTP.');
+    }
+
+    if (saved.otpLockedUntil && new Date(saved.otpLockedUntil) > now) {
+      return sendError(res, 429, `OTP attempts are locked. Try again after ${new Date(saved.otpLockedUntil).toLocaleTimeString()}.`);
+    }
+    if (saved.otpResendCooldownUntil && new Date(saved.otpResendCooldownUntil) > now) {
+      const remaining = Math.ceil((new Date(saved.otpResendCooldownUntil).getTime() - now.getTime()) / 1000);
+      return sendError(res, 429, `Please wait ${remaining} second(s) before requesting another OTP.`);
+    }
+
+    const otpCode = generateOtp();
+    const otpHash = hashOtp(otpCode);
+    const otpExpiry = new Date(now.getTime() + OTP_EXPIRY_MINUTES * 60 * 1000);
+    const otpResendCooldownUntil = new Date(now.getTime() + OTP_RESEND_COOLDOWN_SECONDS * 1000);
+
+    await AlertConfig.findOneAndUpdate(
+      { userId: req.user.id },
+      {
+        otpCode: otpHash,
+        otpExpiry,
+        otpAttempts: 0,
+        otpLockedUntil: null,
+        otpResendCooldownUntil,
+        alterEmailVerified: false,
+      },
+      { new: true, runValidators: true }
+    );
+
+    const smtpConfig = {
+      host: config.smtp.host,
+      port: config.smtp.port,
+      secure: config.smtp.secure,
+      user: config.smtp.user,
+      pass: config.smtp.pass,
+      from: config.smtp.from,
+      to: trimmedEmail,
+    };
+
+    try {
+      await sendOtpEmail(smtpConfig, trimmedEmail, otpCode);
+      res.json({ message: `OTP resent to ${trimmedEmail}.`, email: trimmedEmail, expiresInMinutes: OTP_EXPIRY_MINUTES });
+    } catch (mailError) {
+      logger.error(`Failed to resend OTP email to ${trimmedEmail}: ${mailError.message}`);
+      await AlertConfig.findOneAndUpdate({ userId: req.user.id }, { otpCode: '', otpExpiry: null });
+      sendError(res, 502, 'Failed to resend OTP email. Check SMTP configuration and try again.');
+    }
+  } catch (error) {
+    logger.error(`Resend OTP failed for user ${req.user.id}: ${error.message}`);
+    sendError(res, 500, 'Unable to resend OTP. Please try again.');
   }
 });
 
@@ -210,6 +456,15 @@ router.post('/api/targets', requireAuth, async (req, res) => {
         ? new URL(validation.url).hostname || ''
         : '';
 
+    // Enforce the account's site limit (expiry-aware effective plan; server-side only).
+    const planOwner = await User.findById(req.user.id).select('plan siteLimit planExpiresAt').lean();
+    const { plan: effectivePlan, siteLimit } = getEffectivePlan(planOwner);
+    const siteLimitMessage = `Your ${effectivePlan.name} plan allows up to ${siteLimit} sites. Upgrade your plan in Plans & Billing to add more.`;
+    const existingSites = await Target.countDocuments({ userId: req.user.id });
+    if (existingSites >= siteLimit) {
+      return res.status(403).json({ error: siteLimitMessage, code: 'SITE_LIMIT_REACHED', siteLimit, sitesUsed: existingSites });
+    }
+
     const target = new Target({
       url: validation.url,
       name: derivedName,
@@ -219,9 +474,20 @@ router.post('/api/targets', requireAuth, async (req, res) => {
       expectedStatusCode: trimmedExpectedStatusCode,
       active: active !== undefined ? active : true,
       userId: req.user.id,
+      nextRunAt: Target.computeNextRunAt({
+        scheduleTime: scheduleTime && scheduleTime.trim() ? scheduleTime.trim() : '00:00',
+        frequency: trimmedFrequency,
+      }),
     });
 
     await target.save();
+
+    // Guard against concurrent creates slipping past the pre-check.
+    const sitesAfterSave = await Target.countDocuments({ userId: req.user.id });
+    if (sitesAfterSave > siteLimit) {
+      await Target.deleteOne({ _id: target._id });
+      return res.status(403).json({ error: siteLimitMessage, code: 'SITE_LIMIT_REACHED', siteLimit, sitesUsed: siteLimit });
+    }
 
     // Non-blocking initial check for this target, bypassing the full CSV scan.
     triggerTargetScan(config, target._id.toString()).catch((scanErr) => {
@@ -312,6 +578,15 @@ router.put('/api/targets/:id', requireAuth, async (req, res) => {
     if (alertEmail !== undefined) update.alertEmail = alertEmail.trim();
     if (expectedStatusCode !== undefined) update.expectedStatusCode = expectedStatusCode;
     if (active !== undefined) update.active = active;
+
+    if (scheduleTime !== undefined || frequency !== undefined) {
+      const currentTarget = await Target.findOne({ _id: req.params.id, userId: req.user.id }).lean();
+      if (currentTarget) {
+        const newScheduleTime = scheduleTime !== undefined ? scheduleTime.trim() || '00:00' : currentTarget.scheduleTime;
+        const newFrequency = frequency !== undefined ? frequency.trim() : currentTarget.frequency;
+        update.nextRunAt = Target.computeNextRunAt({ scheduleTime: newScheduleTime, frequency: newFrequency });
+      }
+    }
 
     const target = await Target.findOneAndUpdate(
       { _id: req.params.id, userId: req.user.id },
@@ -425,7 +700,9 @@ router.get('/api/history', requireAuth, async (req, res) => {
     const search = String(req.query.search || '').trim();
     const recordType = ['scan', 'email'].includes(req.query.recordType) ? req.query.recordType : null;
     const targetUrl = typeof req.query.targetUrl === 'string' ? req.query.targetUrl.trim() : '';
+    const targetId = typeof req.query.targetId === 'string' ? req.query.targetId.trim() : '';
     if (targetUrl.length > 2048) return sendError(res, 400, 'History target URL is too long');
+    if (targetId && !mongoose.Types.ObjectId.isValid(targetId)) return sendError(res, 400, 'Invalid targetId');
     const start = req.query.start ? new Date(req.query.start) : null;
     const end = req.query.end ? new Date(req.query.end) : null;
     if ((req.query.start && Number.isNaN(start.getTime())) || (req.query.end && Number.isNaN(end.getTime()))) {
@@ -435,7 +712,7 @@ router.get('/api/history', requireAuth, async (req, res) => {
     const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const pipeline = [
       { $match: { userId: userObjectId } },
-      { $project: { _id: { $toString: '$_id' }, recordType: { $literal: 'scan' }, timestamp: 1, url: 1, name: 1, status: 1, statusCode: 1, responseTimeMs: 1, error: 1, errorMessage: '$error', consecutiveFailures: 1, eventType: { $literal: null }, emailStatus: { $literal: null }, alertType: { $literal: null }, recipientCount: { $literal: null } } },
+      { $project: { _id: { $toString: '$_id' }, recordType: { $literal: 'scan' }, timestamp: 1, url: 1, name: 1, status: 1, statusCode: 1, responseTimeMs: 1, error: 1, errorMessage: '$error', consecutiveFailures: 1, eventType: { $literal: null }, emailStatus: { $literal: null }, alertType: { $literal: null }, recipientCount: { $literal: null }, targetId: { $toString: '$targetId' }, scheduledAt: 1, triggerSource: 1 } },
       { $unionWith: { coll: EmailLog.collection.name, pipeline: [
         { $match: { userId: userObjectId } },
         { $project: {
@@ -463,13 +740,17 @@ router.get('/api/history', requireAuth, async (req, res) => {
             },
           },
           recipientCount: { $convert: { input: '$recipientCount', to: 'int', onError: 0, onNull: 0 } },
+          targetId: { $toString: '$targetId' },
+          scheduledAt: '$scheduledAt',
+          triggerSource: '$triggerSource',
         } },
       ] } },
-      ...((recordType || targetUrl || start || end || search) ? [{ $match: {
+      ...((recordType || targetUrl || targetId || start || end || search) ? [{ $match: {
         ...(recordType ? { recordType } : {}),
         ...(targetUrl ? { url: targetUrl } : {}),
+        ...(targetId ? { targetId } : {}),
         ...(start || end ? { timestamp: { ...(start ? { $gte: start } : {}), ...(end ? { $lte: end } : {}) } } : {}),
-        ...(search ? { $or: ['name', 'url', 'error', 'eventType', 'alertType', 'status', 'statusCode', 'responseTimeMs', 'consecutiveFailures', 'recipientCount', 'recordType'].map((field) => ({ [field]: { $regex: escapedSearch, $options: 'i' } })) } : {}),
+        ...(search ? { $or: ['name', 'url', 'error', 'eventType', 'alertType', 'status', 'statusCode', 'responseTimeMs', 'consecutiveFailures', 'recipientCount', 'recordType', 'targetId', 'triggerSource'].map((field) => ({ [field]: { $regex: escapedSearch, $options: 'i' } })) } : {}),
       } }] : []),
       { $sort: { timestamp: -1, _id: -1 } },
       { $facet: { entries: [{ $skip: skip }, { $limit: limit }], total: [{ $count: 'count' }] } },
@@ -606,7 +887,6 @@ router.post('/api/cron', (req, res) => {
 router.get('/api/scan/status', requireAuth, (req, res) => {
   res.json({
     running: isRunning(),
-    intervalCron: config.scan.intervalCron,
   });
 });
 

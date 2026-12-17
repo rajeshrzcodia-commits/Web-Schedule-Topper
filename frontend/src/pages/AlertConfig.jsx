@@ -1,13 +1,109 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { useOutletContext } from 'react-router-dom';
 import { Mail, Slack, Link, AlertCircle, CheckCircle, Save, Phone } from 'lucide-react';
-import { fetchAlertConfig, fetchTargets, saveAlertConfig, testAlertConfig } from '../api/endpoints';
+import {
+  fetchAlertConfig,
+  fetchTargets,
+  saveAlertConfig,
+  testAlertConfig,
+  sendOtp,
+  verifyOtp,
+  resendOtp,
+} from '../api/endpoints';
 import './AlertConfig.css';
 
 const DEFAULT_EMAIL = 'default_user@example.com';
 
+function OTPBoxes({ value, onChange, disabled, error, autoFocus }) {
+  const inputsRef = useRef([]);
+  const length = 6;
+
+  const handleKeyDown = (e, index) => {
+    if (e.key >= '0' && e.key <= '9') {
+      e.preventDefault();
+      const nextValue = value.substring(0, index) + e.key + value.substring(index + 1);
+      onChange(nextValue);
+      if (index < length - 1) {
+        inputsRef.current[index + 1]?.focus();
+      }
+    } else if (e.key === 'Backspace') {
+      if (value[index] === '') {
+        if (index > 0) {
+          inputsRef.current[index - 1]?.focus();
+        }
+      } else {
+        const nextValue = String(value.substring(0, index)) + String(value.substring(index + 1));
+        onChange(nextValue);
+      }
+    } else if (e.key === 'ArrowLeft' && index > 0) {
+      e.preventDefault();
+      inputsRef.current[index - 1]?.focus();
+    } else if (e.key === 'ArrowRight' && index < length - 1) {
+      e.preventDefault();
+      inputsRef.current[index + 1]?.focus();
+    }
+  };
+
+  const handlePaste = (e, index) => {
+    e.preventDefault();
+    const pasteData = e.clipboardData.getData('text');
+    const digits = pasteData.replace(/\D/g, '').slice(0, length - index);
+    if (digits.length > 0) {
+      let nextValue = value;
+      for (let i = 0; i < digits.length; i++) {
+        nextValue = nextValue.substring(0, index + i) + digits[i] + nextValue.substring(index + i + 1);
+      }
+      onChange(nextValue);
+      const nextFocusIndex = Math.min(index + digits.length, length - 1);
+      inputsRef.current[nextFocusIndex]?.focus();
+    }
+  };
+
+  const handleChange = (e, index) => {
+    const digit = e.target.value.replace(/\D/g, '').slice(0, 1);
+    const nextValue = value.substring(0, index) + digit + value.substring(index + 1);
+    onChange(nextValue);
+    if (digit && index < length - 1) {
+      inputsRef.current[index + 1]?.focus();
+    }
+  };
+
+  useEffect(() => {
+    if (autoFocus && inputsRef.current[0]) {
+      inputsRef.current[0].focus();
+    }
+  }, [autoFocus]);
+
+  return (
+    <div className="alertconfig-otp-boxes" role="group" aria-label="Enter 6-digit OTP">
+      <label className="alertconfig-otp-label">Enter OTP</label>
+      <div className="alertconfig-otp-boxes-row">
+        {[...Array(length)].map((_, i) => (
+          <input
+            key={i}
+            ref={(el) => { inputsRef.current[i] = el; }}
+            type="text"
+            inputMode="numeric"
+            pattern="[0-9]*"
+            maxLength={1}
+            className={`alertconfig-otp-box ${error ? 'alertconfig-otp-box-error' : ''} ${value[i] ? 'alertconfig-otp-box-filled' : ''}`}
+            value={value[i] || ''}
+            onChange={(e) => handleChange(e, i)}
+            onKeyDown={(e) => handleKeyDown(e, i)}
+            onPaste={(e) => handlePaste(e, i)}
+            disabled={disabled}
+            autoComplete="one-time-code"
+            aria-label={`OTP digit ${i + 1}`}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export default function AlertConfig() {
   const { user } = useOutletContext() || {};
+  const userEmail = (user && user.email) || '';
 
   const [toast, setToast] = useState(null);
 
@@ -25,6 +121,17 @@ export default function AlertConfig() {
   const [failureThreshold, setFailureThreshold] = useState('3');
   const [config, setConfig] = useState(null);
   const [validationError, setValidationError] = useState('');
+
+  // Alter Email + OTP verification state
+  const [otpSent, setOtpSent] = useState(false);
+  const [otpVerified, setOtpVerified] = useState(false);
+  const [otpCode, setOtpCode] = useState('');
+  const [otpError, setOtpError] = useState('');
+  const [otpSuccess, setOtpSuccess] = useState('');
+  const [isSendingOtp, setIsSendingOtp] = useState(false);
+  const [isVerifyingOtp, setIsVerifyingOtp] = useState(false);
+  const [resendCooldownSeconds, setResendCooldownSeconds] = useState(0);
+  const [_otpAttemptsRemaining, setOtpAttemptsRemaining] = useState(0);
 
   const [testResult, setTestResult] = useState(null);
   const [isSaving, setIsSaving] = useState(false);
@@ -51,7 +158,12 @@ export default function AlertConfig() {
         const serverConfig = { applyTo: saved.applyTo === 'Selected Schedules' ? saved.applyTo : 'All Schedules', scheduleIds: savedScheduleIds.map((id) => String(id && id._id ? id._id : id)).filter((id) => id && id !== '[object Object]'), emailEnabled: Boolean(saved.emailEnabled), alertEmail: typeof saved.alertEmail === 'string' && saved.alertEmail ? saved.alertEmail : (user && user.email) || DEFAULT_EMAIL, slackEnabled: Boolean(saved.slackEnabled), slackWebhook: typeof saved.slackWebhook === 'string' ? saved.slackWebhook : '', webhookEnabled: Boolean(saved.webhookEnabled), webhookUrl: typeof saved.webhookUrl === 'string' ? saved.webhookUrl : '', notifyDown: Boolean(saved.notifyDown), notifyUp: Boolean(saved.notifyUp), failureThreshold: String(saved.failureThreshold || 3) };
         setConfig(serverConfig);
         setApplyTo(serverConfig.applyTo); setScheduleIds(serverConfig.scheduleIds);
-        setEmailEnabled(serverConfig.emailEnabled); setEmail(serverConfig.alertEmail);
+        setEmailEnabled(serverConfig.emailEnabled);
+        const savedAlterEmail = typeof saved.alterEmail === 'string' ? saved.alterEmail : '';
+        const savedAlterEmailVerified = Boolean(saved.alterEmailVerified);
+        setEmail(savedAlterEmail || serverConfig.alertEmail);
+        setOtpVerified(savedAlterEmailVerified && savedAlterEmail ? savedAlterEmailVerified : false);
+        setOtpSent(Boolean(savedAlterEmail && savedAlterEmailVerified));
         setSlackEnabled(serverConfig.slackEnabled); setSlackWebhook(serverConfig.slackWebhook);
         setWebhookEnabled(serverConfig.webhookEnabled); setWebhookUrl(serverConfig.webhookUrl);
         setNotifyDown(serverConfig.notifyDown); setNotifyUp(serverConfig.notifyUp);
@@ -68,7 +180,7 @@ export default function AlertConfig() {
     return () => { active = false; };
   }, [user]);
 
-  const payload = () => ({ applyTo, scheduleIds: applyTo === 'Selected Schedules' ? scheduleIds : [], emailEnabled, alertEmail: email.trim(), slackEnabled, slackWebhook: slackWebhook.trim(), webhookEnabled, webhookUrl: webhookUrl.trim(), notifyDown, notifyUp, failureThreshold: Number(failureThreshold) });
+  const payload = () => ({ applyTo, scheduleIds: applyTo === 'Selected Schedules' ? scheduleIds : [], emailEnabled, alertEmail: email.trim(), alterEmail: isAlterEmailDifferent(email) ? email.trim() : '', slackEnabled, slackWebhook: slackWebhook.trim(), webhookEnabled, webhookUrl: webhookUrl.trim(), notifyDown, notifyUp, failureThreshold: Number(failureThreshold) });
   const isPrivateIpHostname = (hostname) => {
     const h = hostname.toLowerCase();
     return /^(10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|0\.|2(2[4-9]|3[0-9])\.|2(4[0-9]|5[0-5])\.)/.test(h);
@@ -124,20 +236,145 @@ export default function AlertConfig() {
 
     return '';
   };
+
+  // ---- Alter Email + OTP handlers ----
+
+  const isAlterEmailDifferent = (emailValue) => {
+    const trimmed = typeof emailValue === 'string' ? emailValue.trim() : '';
+    return Boolean(trimmed) && trimmed !== userEmail;
+  };
+
+  const resetOtpState = () => {
+    setOtpSent(false);
+    setOtpVerified(false);
+    setOtpCode('');
+    setOtpError('');
+    setOtpSuccess('');
+    setResendCooldownSeconds(0);
+    setOtpAttemptsRemaining(0);
+  };
+
+  const startResendCooldown = () => {
+    setResendCooldownSeconds(60);
+    const interval = setInterval(() => {
+      setResendCooldownSeconds((prev) => {
+        if (prev <= 1) {
+          clearInterval(interval);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return interval;
+  };
+
+  let resendIntervalRef = null;
+
+  const handleSendOtp = async () => {
+    const emailValue = typeof email === 'string' ? email.trim() : '';
+    if (!isAlterEmailDifferent(emailValue)) {
+      setOtpError('Enter an email address different from your logged-in email.');
+      return;
+    }
+    setOtpError('');
+    setOtpSuccess('');
+    setIsSendingOtp(true);
+    try {
+      const result = await sendOtp({ email: emailValue });
+      setOtpSent(true);
+      setOtpVerified(false);
+      setOtpCode('');
+      setOtpSuccess(result?.message || `OTP sent to ${emailValue}.`);
+      resendIntervalRef = startResendCooldown();
+    } catch (error) {
+      setOtpSent(false);
+      setOtpVerified(false);
+      setOtpError(error?.message || 'Failed to send OTP. Please try again.');
+    } finally {
+      setIsSendingOtp(false);
+    }
+  };
+
+  const handleVerifyOtp = async () => {
+    const emailValue = typeof email === 'string' ? email.trim() : '';
+    const code = typeof otpCode === 'string' ? otpCode.trim() : '';
+    if (!isAlterEmailDifferent(emailValue)) {
+      setOtpError('Enter an email address different from your logged-in email.');
+      return;
+    }
+    if (!/^\d{6}$/.test(code)) {
+      setOtpError('Please enter a valid 6-digit OTP.');
+      return;
+    }
+    setOtpError('');
+    setOtpSuccess('');
+    setIsVerifyingOtp(true);
+    try {
+      const result = await verifyOtp({ email: emailValue, otp: code });
+      setOtpVerified(true);
+      setOtpSent(false);
+      setOtpCode('');
+      setOtpSuccess(result?.message || 'Alter Email verified successfully.');
+      if (resendIntervalRef) { clearInterval(resendIntervalRef); resendIntervalRef = null; }
+      setResendCooldownSeconds(0);
+    } catch (error) {
+      setOtpError(error?.message || 'Invalid or expired OTP. Please request a new one.');
+    } finally {
+      setIsVerifyingOtp(false);
+    }
+  };
+
+  const handleResendOtp = async () => {
+    const emailValue = typeof email === 'string' ? email.trim() : '';
+    if (!isAlterEmailDifferent(emailValue)) {
+      setOtpError('Enter an email address different from your logged-in email.');
+      return;
+    }
+    setOtpError('');
+    setOtpSuccess('');
+    setIsSendingOtp(true);
+    try {
+      const result = await resendOtp({ email: emailValue });
+      setOtpSent(true);
+      setOtpVerified(false);
+      setOtpCode('');
+      setOtpSuccess(result?.message || `OTP resent to ${emailValue}.`);
+      if (resendIntervalRef) { clearInterval(resendIntervalRef); }
+      resendIntervalRef = startResendCooldown();
+    } catch (error) {
+      setOtpSent(false);
+      setOtpVerified(false);
+      setOtpError(error?.message || 'Failed to resend OTP. Please try again.');
+    } finally {
+      setIsSendingOtp(false);
+    }
+  };
+
   const applyConfig = (saved) => {
     setApplyTo(saved.applyTo); setScheduleIds([...saved.scheduleIds]); setEmailEnabled(saved.emailEnabled); setEmail(saved.alertEmail);
     setSlackEnabled(saved.slackEnabled); setSlackWebhook(saved.slackWebhook); setWebhookEnabled(saved.webhookEnabled); setWebhookUrl(saved.webhookUrl);
     setNotifyDown(saved.notifyDown); setNotifyUp(saved.notifyUp); setFailureThreshold(saved.failureThreshold);
+    // Restore OTP verified state from saved config
+    const savedAlterEmail = typeof saved.alterEmail === 'string' ? saved.alterEmail : '';
+    setOtpVerified(Boolean(saved.alterEmailVerified) && Boolean(savedAlterEmail));
+    setOtpSent(Boolean(savedAlterEmail));
   };
   const handleTestNotifications = async () => {
     const settings = payload();
     const error = validateForm(settings);
     if (error) { setValidationError(error); setTestResult(''); return; }
+    // Block test when an unverified Alter Email is set.
+    const emailValue = typeof settings.alterEmail === 'string' && settings.alterEmail ? settings.alterEmail : settings.alertEmail;
+    if (settings.alterEmail && !otpVerified) {
+      setValidationError('Please verify the Alter Email with OTP before sending a test notification.');
+      setTestResult('');
+      return;
+    }
     setValidationError('');
     setTestResult('Sending test notification...');
     setIsTesting(true);
     try {
-      const result = await testAlertConfig(settings);
+      const result = await testAlertConfig({ ...settings, alertEmail: emailValue });
       setTestResult(result?.message || 'Test notification sent.');
     } catch (error) {
       setTestResult(error?.message || 'Could not send test notification.');
@@ -159,6 +396,11 @@ export default function AlertConfig() {
     const settings = payload();
     const error = validateForm(settings);
     if (error) { setValidationError(error); return; }
+    // Block save when an unverified Alter Email is set.
+    if (settings.alterEmail && !otpVerified) {
+      setValidationError('Please verify the Alter Email with OTP before saving.');
+      return;
+    }
     setValidationError('');
     setIsSaving(true);
     try {
@@ -171,6 +413,7 @@ export default function AlertConfig() {
         scheduleIds: (Array.isArray(saved.scheduleIds) ? saved.scheduleIds : settings.scheduleIds).map((id) => String(id && id._id ? id._id : id)).filter((id) => id && id !== '[object Object]'),
         emailEnabled: typeof saved.emailEnabled === 'boolean' ? saved.emailEnabled : settings.emailEnabled,
         alertEmail: typeof saved.alertEmail === 'string' ? saved.alertEmail : settings.alertEmail,
+        alterEmail: typeof saved.alterEmail === 'string' ? saved.alterEmail : settings.alterEmail,
         slackEnabled: typeof saved.slackEnabled === 'boolean' ? saved.slackEnabled : settings.slackEnabled,
         slackWebhook: typeof saved.slackWebhook === 'string' ? saved.slackWebhook : settings.slackWebhook,
         webhookEnabled: typeof saved.webhookEnabled === 'boolean' ? saved.webhookEnabled : settings.webhookEnabled,
@@ -229,7 +472,7 @@ export default function AlertConfig() {
                     onChange={() => setEmailEnabled(!emailEnabled)}
                   />
                   <span className="alertconfig-checkmark"></span>
-                  Email Alerts
+                  Alter Email
                 </label>
                 <div className="alertconfig-input-wrap">
                   <span className="alertconfig-input-addon">
@@ -240,13 +483,99 @@ export default function AlertConfig() {
                     placeholder="default_user@example.com"
                     className="alertconfig-field-input"
                     value={email}
-                    onChange={(e) => setEmail(e.target.value)}
+                    onChange={(e) => {
+                      const nextEmail = e.target.value.trim();
+                      setEmail(nextEmail);
+                      // Reset OTP verification if the user edits the Alter Email after verifying.
+                      if (otpVerified && isAlterEmailDifferent(nextEmail)) {
+                        setOtpVerified(false);
+                        setOtpSent(false);
+                        setOtpCode('');
+                        setOtpError('');
+                        setOtpSuccess('');
+                        setResendCooldownSeconds(0);
+                      }
+                    }}
                     disabled={!emailEnabled}
                   />
                 </div>
                 <p className="alertconfig-channel-hint">
                   Default registered email: {defaultEmail}
                 </p>
+
+                {/* Alter Email OTP verification UI */}
+                {isAlterEmailDifferent(email) && (
+                  <div className="alertconfig-otp-group">
+                    {!otpVerified && (
+                      <>
+                        {!otpSent ? (
+                          <button
+                            type="button"
+                            className="alertconfig-btn-alter"
+                            disabled={isSendingOtp}
+                            onClick={handleSendOtp}
+                          >
+                            {isSendingOtp ? 'Sending OTP...' : 'Verify'}
+                          </button>
+                        ) : (
+                          <>
+                            <OTPBoxes
+                              value={otpCode}
+                              onChange={setOtpCode}
+                              disabled={isVerifyingOtp}
+                              error={Boolean(otpError)}
+                              autoFocus
+                            />
+                            <div className="alertconfig-otp-actions">
+                              <button
+                                type="button"
+                                className="alertconfig-btn-alter"
+                                disabled={isVerifyingOtp || !/^\d{6}$/.test(otpCode)}
+                                onClick={handleVerifyOtp}
+                              >
+                                {isVerifyingOtp ? 'Verifying...' : 'Verify OTP'}
+                              </button>
+                              {resendCooldownSeconds > 0 ? (
+                                <button
+                                  type="button"
+                                  className="alertconfig-btn-alter alertconfig-btn-resend"
+                                  disabled
+                                >
+                                  Resend OTP ({resendCooldownSeconds}s)
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="alertconfig-btn-alter alertconfig-btn-resend"
+                                  disabled={!otpSent}
+                                  onClick={handleResendOtp}
+                                >
+                                  Resend OTP
+                                </button>
+                              )}
+                            </div>
+                          </>
+                        )}
+                        {otpError && <p className="alertconfig-channel-hint alertconfig-otp-error">{otpError}</p>}
+                        {otpSuccess && <p className="alertconfig-channel-hint alertconfig-otp-success">{otpSuccess}</p>}
+                      </>
+                    )}
+                    {otpVerified && (
+                      <>
+                        <span className="alertconfig-channel-hint alertconfig-otp-verified">
+                          ✔ Alter Email verified
+                        </span>
+                        <button
+                          type="button"
+                          className="alertconfig-btn-alter alertconfig-btn-resend"
+                          onClick={handleSendOtp}
+                        >
+                            Change Email
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
 
                 <label className="alertconfig-checkbox">
                   <input
@@ -365,7 +694,24 @@ export default function AlertConfig() {
             >
               {isTesting ? 'Sending test notification...' : 'Test Notifications'}
             </button>
-            <button type="button" className="alertconfig-btn-test" disabled={!config} onClick={() => { if (config) { applyConfig(config); setValidationError(''); setTestResult(null); } }}>Reset</button>
+            <button type="button" className="alertconfig-btn-test" disabled={!config} onClick={() => { 
+  if (config) {
+    resetOtpState();
+    setEmail(userEmail);
+    setApplyTo(config.applyTo);
+    setScheduleIds(config.scheduleIds ? [...config.scheduleIds] : []);
+    setEmailEnabled(config.emailEnabled);
+    setSlackEnabled(config.slackEnabled);
+    setSlackWebhook(config.slackWebhook || '');
+    setWebhookEnabled(config.webhookEnabled);
+    setWebhookUrl(config.webhookUrl || '');
+    setNotifyDown(config.notifyDown);
+    setNotifyUp(config.notifyUp);
+    setFailureThreshold(config.failureThreshold || '3');
+    setValidationError('');
+    setTestResult(null);
+  }
+}}>Reset</button>
             <button type="submit" className="alertconfig-btn-save" disabled={isSaving}>
               {isSaving ? 'Saving...' : (<><Save size={16} strokeWidth={2} /> Save Settings</>)}
             </button>

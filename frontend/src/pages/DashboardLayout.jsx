@@ -136,6 +136,11 @@ export default function DashboardLayout() {
     };
   }, [handleClickOutside, handleKeyDown]);
 
+  const handleLogout = useCallback(async () => {
+    await logout();
+    navigate('/login', { replace: true });
+  }, [logout, navigate]);
+
   const avatar = user
     ? user.name ? user.name.charAt(0).toUpperCase() : 'U'
     : '';
@@ -189,11 +194,6 @@ export default function DashboardLayout() {
     setSelectedFilter(item);
     setSearchDropdownOpen(false);
   };
-
-  const handleLogout = useCallback(async () => {
-    await logout();
-    navigate('/login', { replace: true });
-  }, [logout, navigate]);
 
   const toggleTheme = () => {
     const nextTheme = theme === 'light' ? 'dark' : 'light';

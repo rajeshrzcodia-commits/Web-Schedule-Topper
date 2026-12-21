@@ -6,6 +6,8 @@ const alertConfigSchema = new mongoose.Schema({
   scheduleIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Target' }],
   emailEnabled: { type: Boolean, default: false },
   alertEmail: { type: String, trim: true, default: '' },
+  // Whether `alertEmail` may receive email: true for the login email or an OTP-verified address.
+  alertEmailVerified: { type: Boolean, default: false },
   slackEnabled: { type: Boolean, default: false },
   slackWebhook: { type: String, trim: true, default: '' },
   webhookEnabled: { type: Boolean, default: false },

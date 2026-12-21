@@ -87,6 +87,23 @@ const userSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    // True once ownership of `email` is proven: Google sign-in with a verified
+    // Google email, or completing a password reset sent to that address.
+    emailVerified: {
+      type: Boolean,
+      default: false,
+    },
+    // Password reset: only the SHA-256 hash of the emailed token is stored.
+    passwordResetTokenHash: {
+      type: String,
+      default: '',
+      select: false,
+    },
+    passwordResetExpiresAt: {
+      type: Date,
+      default: null,
+      select: false,
+    },
     // Billing plan. Existing users without these fields are treated as Free / 3 sites.
     // The effective plan (expiry-aware) is resolved by config/plans.getEffectivePlan.
     plan: {
@@ -114,22 +131,14 @@ const userSchema = new mongoose.Schema(
 );
 
 // Prevent passwordHash from leaking in JSON/Object responses by default.
-userSchema.set('toJSON', {
-  virtuals: true,
-  versionKey: false,
-  transform: (doc, ret) => {
-    delete ret.passwordHash;
-    return ret;
-  },
-});
-userSchema.set('toObject', {
-  virtuals: true,
-  versionKey: false,
-  transform: (doc, ret) => {
-    delete ret.passwordHash;
-    return ret;
-  },
-});
+const stripSecrets = (doc, ret) => {
+  delete ret.passwordHash;
+  delete ret.passwordResetTokenHash;
+  delete ret.passwordResetExpiresAt;
+  return ret;
+};
+userSchema.set('toJSON', { virtuals: true, versionKey: false, transform: stripSecrets });
+userSchema.set('toObject', { virtuals: true, versionKey: false, transform: stripSecrets });
 
 userSchema.statics.hashPassword = hashPassword;
 userSchema.statics.verifyPassword = verifyPassword;

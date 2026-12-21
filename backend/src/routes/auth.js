@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const express = require('express');
 const router = express.Router();
 const User = require('../models/User');
@@ -6,12 +7,32 @@ const {
   generateToken,
 } = require('../middleware/authMiddleware');
 const { config } = require('../config/env');
+const {
+  loginLimiter,
+  registerLimiter,
+  googleAuthLimiter,
+  forgotPasswordLimiter,
+  resetPasswordLimiter,
+} = require('../middleware/rateLimit');
+const { sendPasswordResetEmail } = require('../services/emailService');
 const { createLogger } = require('../config/logger');
 
 const logger = createLogger('auth');
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PASSWORD_MIN_LENGTH = 8;
+const RESET_TOKEN_TTL_MINUTES = 30;
+const FORGOT_PASSWORD_MESSAGE = 'If an account exists for that email, a password reset link has been sent.';
+
+const hashResetToken = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
+
+// Reset links point at the configured frontend, never at a request-supplied host.
+const getFrontendBaseUrl = () => {
+  const configured = process.env.FRONTEND_URL
+    || String(process.env.CORS_ORIGIN || '').split(',').map((s) => s.trim()).find(Boolean)
+    || 'http://localhost:5001';
+  return configured.trim().replace(/\/+$/, '');
+};
 
 const serializeUser = (user) => ({
   id: user._id.toString(),
@@ -65,7 +86,7 @@ const validateLoginBody = (body) => {
 };
 
 // POST /api/auth/register
-router.post('/register', async (req, res) => {
+router.post('/register', registerLimiter, async (req, res) => {
   try {
     const validation = validateRegisterBody(req.body);
     if (!validation.valid) {
@@ -115,7 +136,7 @@ router.post('/register', async (req, res) => {
 });
 
 // POST /api/auth/login
-router.post('/login', async (req, res) => {
+router.post('/login', loginLimiter, async (req, res) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const validation = validateLoginBody(body);
@@ -170,7 +191,7 @@ router.post('/login', async (req, res) => {
 });
 
 // POST /api/auth/google
-router.post('/google', async (req, res) => {
+router.post('/google', googleAuthLimiter, async (req, res) => {
   try {
     const { credential } = req.body;
 
@@ -201,7 +222,7 @@ router.post('/google', async (req, res) => {
     }
 
     if (tokenInfo.email_verified !== true && tokenInfo.email_verified !== 'true') {
-      return res.status(400).json({ error: 'Google account email must be verified' });
+      return res.status(403).json({ error: 'Your Google account email is not verified. Verify it with Google, then try again.', code: 'GOOGLE_EMAIL_UNVERIFIED' });
     }
 
     if (typeof tokenInfo.sub !== 'string' || !tokenInfo.sub.trim()) {
@@ -217,28 +238,46 @@ router.post('/google', async (req, res) => {
     }
 
     let user = await User.findOne({ googleId }).lean();
-    if (!user) {
-      user = await User.findOne({ email }).lean();
-    }
 
     if (!user) {
-      user = new User({
-        name,
-        email,
-        authProvider: 'google',
-        googleId,
-        passwordHash: '',
-      });
-      await user.save();
-      user = user.toObject ? user.toObject() : user;
-    } else if (user.authProvider === 'local' && !user.googleId) {
-      user.googleId = googleId;
-      user.authProvider = 'google';
-      await User.findByIdAndUpdate(user._id, {
-        googleId,
-        authProvider: 'google',
-      });
-      user = await User.findById(user._id).lean();
+      const existing = await User.findOne({ email }).lean();
+      if (existing) {
+        if (existing.googleId && existing.googleId !== googleId) {
+          return res.status(409).json({
+            error: 'This email is already linked to a different Google account.',
+            code: 'GOOGLE_ACCOUNT_MISMATCH',
+          });
+        }
+        // Never merge into an account whose email ownership was not proven: whoever created it
+        // (e.g. an unverified password signup) would otherwise keep access to this Google user.
+        if (!existing.emailVerified) {
+          logger.warn(`Refused Google link to unverified account ${existing._id}`);
+          return res.status(409).json({
+            error: 'An account with this email already exists but its email address has not been verified. '
+              + 'Sign in with your password, or use "Forgot Password?" to verify this email and set a new password. '
+              + 'You can sign in with Google after that.',
+            code: 'ACCOUNT_EMAIL_UNVERIFIED',
+          });
+        }
+        user = await User.findByIdAndUpdate(
+          existing._id,
+          { googleId, authProvider: 'google', emailVerified: true },
+          { new: true, lean: true }
+        );
+      } else {
+        const created = new User({
+          name,
+          email,
+          authProvider: 'google',
+          googleId,
+          passwordHash: '',
+          emailVerified: true,
+        });
+        await created.save();
+        user = created.toObject();
+      }
+    } else if (!user.emailVerified && user.email === email) {
+      await User.updateOne({ _id: user._id }, { emailVerified: true });
     }
 
     const token = generateToken(user._id.toString(), user.tokenVersion || 0);
@@ -250,6 +289,74 @@ router.post('/google', async (req, res) => {
   } catch (error) {
     logger.error(`Google auth error: ${error.message}`);
     return res.status(500).json({ error: error.message || 'Google authentication failed' });
+  }
+});
+
+// POST /api/auth/forgot-password
+// Always answers with the same generic message so it cannot be used to discover accounts.
+router.post('/forgot-password', forgotPasswordLimiter, async (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!email || !EMAIL_REGEX.test(email)) {
+    return res.status(400).json({ error: 'Enter a valid email address.' });
+  }
+
+  try {
+    const user = await User.findOne({ email }).select('_id email passwordHash').lean();
+    if (user && user.passwordHash) {
+      const token = crypto.randomBytes(32).toString('hex');
+      await User.updateOne(
+        { _id: user._id },
+        {
+          passwordResetTokenHash: hashResetToken(token),
+          passwordResetExpiresAt: new Date(Date.now() + RESET_TOKEN_TTL_MINUTES * 60 * 1000),
+        }
+      );
+      const resetUrl = `${getFrontendBaseUrl()}/reset-password?token=${token}`;
+      try {
+        await sendPasswordResetEmail({ ...config.smtp, to: user.email }, user.email, resetUrl, RESET_TOKEN_TTL_MINUTES);
+      } catch (mailError) {
+        logger.error(`Password reset email failed for user ${user._id}: ${mailError.message}`);
+      }
+    }
+  } catch (error) {
+    logger.error(`Forgot password error: ${error.message}`);
+  }
+
+  return res.status(200).json({ message: FORGOT_PASSWORD_MESSAGE });
+});
+
+// POST /api/auth/reset-password
+router.post('/reset-password', resetPasswordLimiter, async (req, res) => {
+  try {
+    const { token, password } = req.body || {};
+    if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token.trim())) {
+      return res.status(400).json({ error: 'This reset link is invalid or has expired. Request a new one.', code: 'RESET_TOKEN_INVALID' });
+    }
+    const pwResult = User.validatePassword(password);
+    if (!pwResult.valid) {
+      return res.status(400).json({ error: pwResult.message });
+    }
+
+    // Atomic match-and-clear makes the token single-use even under concurrent requests.
+    // Bumping tokenVersion invalidates every existing session token.
+    const updated = await User.findOneAndUpdate(
+      { passwordResetTokenHash: hashResetToken(token.trim()), passwordResetExpiresAt: { $gt: new Date() } },
+      {
+        $set: { passwordHash: User.hashPassword(password), emailVerified: true },
+        $unset: { passwordResetTokenHash: '', passwordResetExpiresAt: '' },
+        $inc: { tokenVersion: 1 },
+      },
+      { new: true, lean: true }
+    );
+    if (!updated) {
+      return res.status(400).json({ error: 'This reset link is invalid or has expired. Request a new one.', code: 'RESET_TOKEN_INVALID' });
+    }
+
+    logger.info(`Password reset completed for user ${updated._id}`);
+    return res.status(200).json({ message: 'Your password has been reset. You can now sign in with your new password.' });
+  } catch (error) {
+    logger.error(`Reset password error: ${error.message}`);
+    return res.status(500).json({ error: 'Password reset failed. Please try again.' });
   }
 });
 

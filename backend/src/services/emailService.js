@@ -1,10 +1,11 @@
 const nodemailer = require('nodemailer');
-const { createHash } = require('node:crypto');
+const { createHash, randomInt } = require('node:crypto');
 const { createLogger } = require('../config/logger');
 const EmailLog = require('../models/EmailLog');
 const { isDbConnected } = require('../config/mongoose');
 const { config } = require('../config/env');
 const { postJsonSafely } = require('./webhookSecurity');
+const { partitionRecipientsForUser } = require('./alertEmailVerification');
 
 const logger = createLogger('email');
 
@@ -140,13 +141,15 @@ const getTransporter = (smtpConfig) => {
   return transporter;
 };
 
+const UNVERIFIED_RECIPIENT_ERROR = 'Alert email address is not verified. Verify it in Alert Configuration to receive email alerts.';
+
 const sendAlert = async (smtpConfig, alert) => {
   const { type, target } = alert;
   console.log(
     `[email-debug] sendAlert START | type=${type} | target=${target.name || target.url} | url=${target.url}`
   );
 
-  const recipients = parseRecipients(smtpConfig.to);
+  let recipients = parseRecipients(smtpConfig.to);
   console.log(
     `[email-debug] sendAlert | recipients parsed=${recipients.length} | from=${smtpConfig.from || 'NOT_SET'} | to=${smtpConfig.to || 'NOT_SET'}`
   );
@@ -158,6 +161,25 @@ const sendAlert = async (smtpConfig, alert) => {
       `Down alert email skipped for ${target.name || target.url}: no alertEmail configured.`
     );
     await recordEmailEvent({ target, eventType: 'alert', alertType: type, status: 'skipped', scanResultId: alert.scanResultId });
+    return false;
+  }
+
+  // H4: only verified addresses may receive alert email; unverified ones are skipped, never thrown.
+  let unverifiedRecipients = [];
+  try {
+    const { allowed, blocked } = await partitionRecipientsForUser(target.userId, recipients);
+    recipients = allowed;
+    unverifiedRecipients = blocked;
+  } catch (verifyError) {
+    logger.warn(`Could not check alert recipient verification for ${target.name || target.url}: ${verifyError.message}`);
+    unverifiedRecipients = recipients;
+    recipients = [];
+  }
+  if (unverifiedRecipients.length > 0) {
+    logger.info(`Alert email skipped for ${unverifiedRecipients.length} unverified recipient(s) of ${target.name || target.url}.`);
+  }
+  if (recipients.length === 0) {
+    await recordEmailEvent({ target, eventType: 'alert', alertType: type, status: 'skipped', error: UNVERIFIED_RECIPIENT_ERROR, scanResultId: alert.scanResultId });
     return false;
   }
   if (!smtpConfig.from) {
@@ -343,10 +365,8 @@ const OTP_MAX_ATTEMPTS = 5;
 const OTP_LOCKOUT_MINUTES = 15;
 const OTP_RESEND_COOLDOWN_SECONDS = 60;
 
-const generateOtp = () => {
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
-  return code;
-};
+// Cryptographically secure 6-digit code.
+const generateOtp = () => String(randomInt(100000, 1000000));
 
 const hashOtp = (code) => {
   const crypto = require('node:crypto');
@@ -396,6 +416,33 @@ const sendOtpEmail = async (smtpConfig, toEmail, otpCode) => {
   }
 };
 
+/** Password reset email with a single-use link. */
+const sendPasswordResetEmail = async (smtpConfig, toEmail, resetUrl, expiresInMinutes) => {
+  const recipients = parseRecipients(toEmail);
+  if (recipients.length === 0) throw new Error('No valid recipient email for password reset.');
+  if (!smtpConfig.from) throw new Error('No sender configured. Set ALERT_FROM.');
+
+  const tx = getTransporter(smtpConfig);
+  const safeUrl = escapeHtml(resetUrl);
+  const html = `
+    <h2>Reset your password</h2>
+    <p>We received a request to reset the password for your Web Schedule Topper account.</p>
+    <p><a href="${safeUrl}" style="display:inline-block; background:#127854; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-weight:bold;">Reset password</a></p>
+    <p>Or open this link: <br><a href="${safeUrl}">${safeUrl}</a></p>
+    <p>This link expires in ${escapeHtml(expiresInMinutes)} minutes and can be used once. If you did not request a reset, you can ignore this email.</p>
+    <p style="margin-top:20px; color:#666; font-size:12px;">Sent by Web Schedule Topper. Do not reply to this email.</p>
+  `;
+
+  await tx.sendMail({
+    from: smtpConfig.from,
+    to: recipients,
+    subject: '[Web Schedule Topper] Reset your password',
+    html,
+  });
+  logger.info('Password reset email sent.');
+  return true;
+};
+
 const sendConfiguredNotification = async (settings, target, type = 'test', options = {}) => {
   const message = { type, target: target || { name: 'Notification test', url: 'https://example.com' }, result: { status: type === 'recovery' ? 'up' : 'down', url: (target && target.url) || 'https://example.com', statusCode: null, responseTimeMs: null, error: type === 'test' ? 'Test notification' : null }, consecutiveFailures: 0 };
   const deliveries = [];
@@ -405,7 +452,21 @@ const sendConfiguredNotification = async (settings, target, type = 'test', optio
       ? options.emailRecipient
       : settings.alertEmail;
     const to = typeof configuredRecipient === 'string' ? configuredRecipient.trim() : '';
-    if (parseRecipients(to).length > 0) {
+    let unverified = false;
+    if (parseRecipients(to).length > 0 && message.target.userId) {
+      try {
+        const { allowed } = await partitionRecipientsForUser(message.target.userId, parseRecipients(to));
+        unverified = allowed.length === 0;
+      } catch (verifyError) {
+        logger.warn(`Could not check alert recipient verification: ${verifyError.message}`);
+        unverified = true;
+      }
+    }
+    if (unverified) {
+      // Skip cleanly: other channels still deliver and the scheduler does not treat this as an error.
+      emailSkipped = true;
+      await recordEmailEvent({ target: message.target, eventType: 'alert', alertType: type, status: 'skipped', error: UNVERIFIED_RECIPIENT_ERROR });
+    } else if (parseRecipients(to).length > 0) {
       if (options.hasDelivered?.('email', to)) {
         deliveries.push('email');
       } else if (await sendAlert({ ...config.smtp, to }, message)) {
@@ -462,6 +523,8 @@ module.exports = {
   sendConfiguredNotification,
   notificationReceiptKey,
   sendOtpEmail,
+  sendPasswordResetEmail,
+  UNVERIFIED_RECIPIENT_ERROR,
   generateOtp,
   hashOtp,
   OTP_EXPIRY_MINUTES,

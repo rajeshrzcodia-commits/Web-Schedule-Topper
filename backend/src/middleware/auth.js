@@ -22,8 +22,12 @@ const apiKeyAuth = (req, res, next) => {
   // Origin validation is handled by the cors middleware before this runs.
   if (req.method === 'OPTIONS') return next();
 
-  // Vercel cron requests authenticate through the route's x-vercel-cron check.
-  if (req.method === 'POST' && req.path === '/api/cron') return next();
+  // Cron requests authenticate in the route with Authorization: Bearer <CRON_SECRET>.
+  // Vercel Cron uses GET; external schedulers may use POST. POST /api/scan uses the same guard.
+  if ((req.method === 'GET' || req.method === 'POST') && req.path === '/api/cron') return next();
+  if (req.method === 'POST' && req.path === '/api/scan') return next();
+  // Razorpay webhooks authenticate with x-razorpay-signature, checked in the route.
+  if (req.method === 'POST' && req.path === '/api/billing/webhook') return next();
 
   // Exempt all /api/auth routes so login/register/Google work without an API key.
   if (req.path.startsWith(AUTH_PATH_PREFIX)) return next();

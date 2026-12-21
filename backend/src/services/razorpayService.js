@@ -38,6 +38,19 @@ const verifyPaymentSignature = ({ orderId, paymentId, signature }) => {
   return crypto.timingSafeEqual(expectedBuf, providedBuf);
 };
 
+/**
+ * Verify a webhook delivery: x-razorpay-signature = HMAC_SHA256(raw body, RAZORPAY_WEBHOOK_SECRET) hex.
+ * Must be given the exact raw bytes received. Fails closed when the secret is not configured.
+ */
+const verifyWebhookSignature = (rawBody, signature) => {
+  const secret = config.razorpay.webhookSecret;
+  if (!secret || !Buffer.isBuffer(rawBody) || typeof signature !== 'string' || !signature) return false;
+  const expectedBuf = Buffer.from(crypto.createHmac('sha256', secret).update(rawBody).digest('hex'), 'utf8');
+  const providedBuf = Buffer.from(signature.trim(), 'utf8');
+  if (expectedBuf.length !== providedBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+};
+
 /** Pull a readable message out of a Razorpay SDK error ({ statusCode, error: { description } }). */
 const describeRazorpayError = (err) => {
   const description = err && err.error && (err.error.description || err.error.reason);
@@ -48,5 +61,6 @@ module.exports = {
   getRazorpayClient,
   isRazorpayConfigured,
   verifyPaymentSignature,
+  verifyWebhookSignature,
   describeRazorpayError,
 };

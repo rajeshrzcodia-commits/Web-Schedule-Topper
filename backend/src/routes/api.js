@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const ScanResult = require('../models/ScanResult');
 const EmailLog = require('../models/EmailLog');
@@ -24,7 +25,9 @@ const {
 } = require('../services/emailService');
 const { validateWebhookUrl } = require('../services/webhookSecurity');
 const { requireAuth } = require('../middleware/authMiddleware');
+const { alertTestLimiter, otpLimiter } = require('../middleware/rateLimit');
 const { getEffectivePlan } = require('../config/plans');
+const { normalizeEmail, isVerifiedAlertEmail } = require('../services/alertEmailVerification');
 
 const logger = createLogger('api');
 
@@ -57,6 +60,52 @@ const validateAlertConfig = (body) => {
   return null;
 };
 
+// OTP state (hash, attempts, lockout) never leaves the server.
+const OTP_PRIVATE_FIELDS = ['otpCode', 'otpExpiry', 'otpAttempts', 'otpLockedUntil', 'otpResendCooldownUntil'];
+const toPublicAlertConfig = (alertConfig, loginEmail) => {
+  const publicConfig = { ...alertConfig };
+  OTP_PRIVATE_FIELDS.forEach((field) => { delete publicConfig[field]; });
+  publicConfig.alertEmailVerified = isVerifiedAlertEmail(publicConfig.alertEmail, { loginEmail, alertConfig });
+  return publicConfig;
+};
+
+const otpSmtpConfig = (to) => ({
+  host: config.smtp.host,
+  port: config.smtp.port,
+  secure: config.smtp.secure,
+  user: config.smtp.user,
+  pass: config.smtp.pass,
+  from: config.smtp.from,
+  to,
+});
+
+/**
+ * Send a verification OTP to a newly saved alert email. Respects the existing lockout and
+ * resend cooldown. Returns true when an email was sent.
+ */
+const issueAlertEmailOtp = async (userId, email, current) => {
+  const now = new Date();
+  if (current && current.otpLockedUntil && new Date(current.otpLockedUntil) > now) return false;
+  if (current && current.otpResendCooldownUntil && new Date(current.otpResendCooldownUntil) > now) return false;
+
+  const otpCode = generateOtp();
+  await AlertConfig.updateOne({ userId }, {
+    otpCode: hashOtp(otpCode),
+    otpExpiry: new Date(now.getTime() + OTP_EXPIRY_MINUTES * 60 * 1000),
+    otpAttempts: 0,
+    otpLockedUntil: null,
+    otpResendCooldownUntil: new Date(now.getTime() + OTP_RESEND_COOLDOWN_SECONDS * 1000),
+  });
+  try {
+    await sendOtpEmail(otpSmtpConfig(email), email, otpCode);
+    return true;
+  } catch (mailError) {
+    logger.error(`Failed to send alert email verification OTP for user ${userId}: ${mailError.message}`);
+    await AlertConfig.updateOne({ userId }, { otpCode: '', otpExpiry: null });
+    return false;
+  }
+};
+
 const sendError = (res, status, message) => {
   const errorMessage =
     config.nodeEnv === 'production' && status === 500
@@ -82,8 +131,8 @@ router.get('/', (req, res) => {
       targets: '/api/targets',
       results: '/api/results',
       latest: '/api/results/latest',
-      triggerScan: 'POST /api/scan',
-      cron: 'POST /api/cron (requires x-vercel-cron: 1 header)',
+      triggerScan: 'POST /api/scan (requires Authorization: Bearer <CRON_SECRET>)',
+      cron: 'GET|POST /api/cron (requires Authorization: Bearer <CRON_SECRET>)',
       scanStatus: '/api/scan/status',
     },
   });
@@ -119,7 +168,8 @@ router.get('/api/targets', requireAuth, async (req, res) => {
 router.get('/api/alert-config', requireAuth, async (req, res) => {
   try {
     const saved = await AlertConfig.findOne({ userId: req.user.id }).lean();
-    res.json({ config: { ...alertConfigDefaults(req.user.email || ''), ...(saved || {}), alertEmail: (saved && saved.alertEmail) || req.user.email || '' } });
+    const merged = { ...alertConfigDefaults(req.user.email || ''), ...(saved || {}), alertEmail: (saved && saved.alertEmail) || req.user.email || '' };
+    res.json({ config: toPublicAlertConfig(merged, req.user.email) });
   } catch (error) { sendError(res, 500, error.message); }
 });
 
@@ -140,28 +190,24 @@ router.put('/api/alert-config', requireAuth, async (req, res) => {
 
     const saved = await AlertConfig.findOne({ userId: req.user.id }).lean();
 
-    // If a non-default alter email is provided that differs from the logged-in user's email,
-    // it must be OTP-verified before saving.
-    if (submittedAlterEmail && submittedAlterEmail !== userEmail) {
-      if (!saved || !saved.alterEmailVerified || saved.alterEmail !== submittedAlterEmail) {
-        return sendError(res, 400, 'Alter Email must be verified with OTP before saving.');
-      }
-    }
-
-    // If the alter email is being changed to a different value, reset verification status.
-    let alterEmailVerified = saved ? Boolean(saved.alterEmailVerified) : false;
-    let otpReset = {};
-    if (saved && saved.alterEmail && saved.alterEmail !== submittedAlterEmail) {
-      alterEmailVerified = false;
-      otpReset = { otpCode: '', otpExpiry: null, otpAttempts: 0, otpLockedUntil: null, otpResendCooldownUntil: null };
-    }
+    // H4: the login email is trusted. Any other address (whether sent as alterEmail or alertEmail)
+    // is saved as the alter email and stays unverified until its OTP is confirmed.
+    const isLoginEmail = normalizeEmail(effectiveEmail) === normalizeEmail(userEmail);
+    const alterEmail = isLoginEmail ? '' : effectiveEmail;
+    const sameAlterEmail = Boolean(saved) && normalizeEmail(saved.alterEmail) === normalizeEmail(alterEmail);
+    const alterEmailVerified = Boolean(alterEmail) && sameAlterEmail && Boolean(saved.alterEmailVerified);
+    const alertEmailVerified = isLoginEmail || alterEmailVerified;
+    const otpReset = saved && saved.alterEmail && !sameAlterEmail
+      ? { otpCode: '', otpExpiry: null, otpAttempts: 0, otpLockedUntil: null, otpResendCooldownUntil: null }
+      : {};
 
     const values = {
       ...alertConfigDefaults(userEmail),
       ...req.body,
       alertEmail: effectiveEmail,
-      alterEmail: submittedAlterEmail,
+      alterEmail,
       alterEmailVerified,
+      alertEmailVerified,
       slackWebhook: typeof req.body.slackWebhook === 'string' ? req.body.slackWebhook.trim() : '',
       scheduleIds,
       failureThreshold: Number(req.body.failureThreshold),
@@ -169,8 +215,26 @@ router.put('/api/alert-config', requireAuth, async (req, res) => {
       ...otpReset,
     };
 
+    // Strip OTP fields a client might submit; they are only ever set by the server.
+    OTP_PRIVATE_FIELDS.forEach((field) => { if (!(field in otpReset)) delete values[field]; });
+    delete values._id;
+
     const savedConfig = await AlertConfig.findOneAndUpdate({ userId: req.user.id }, values, { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }).lean();
-    res.json({ config: savedConfig, message: 'Alert settings saved.' });
+
+    let verificationSent = false;
+    if (!alertEmailVerified) {
+      const pendingOtp = sameAlterEmail && savedConfig.otpCode && savedConfig.otpExpiry && new Date(savedConfig.otpExpiry) > new Date();
+      if (!pendingOtp) verificationSent = await issueAlertEmailOtp(req.user.id, alterEmail, savedConfig);
+    }
+    const message = alertEmailVerified
+      ? 'Alert settings saved.'
+      : `Alert settings saved. Email alerts to ${alterEmail} are paused until it is verified${verificationSent ? ' — a verification code was sent to that address' : ''}.`;
+    res.json({
+      config: toPublicAlertConfig(savedConfig, userEmail),
+      message,
+      verificationRequired: !alertEmailVerified,
+      verificationSent,
+    });
   } catch (error) {
     if (error instanceof mongoose.Error.ValidationError || error instanceof mongoose.Error.CastError) {
       logger.warn(`Rejected invalid alert configuration for user ${req.user.id}: ${error.message}`);
@@ -181,11 +245,20 @@ router.put('/api/alert-config', requireAuth, async (req, res) => {
   }
 });
 
-router.post('/api/alert-config/test', requireAuth, async (req, res) => {
+router.post('/api/alert-config/test', requireAuth, alertTestLimiter, async (req, res) => {
   try {
     const error = validateAlertConfig(req.body || {});
     if (error) return sendError(res, 400, error);
     const settings = { ...alertConfigDefaults(req.user.email || ''), ...req.body, failureThreshold: Number(req.body.failureThreshold) };
+    if (settings.emailEnabled === true) {
+      const saved = await AlertConfig.findOne({ userId: req.user.id }).select('alterEmail alterEmailVerified').lean();
+      if (!isVerifiedAlertEmail(settings.alertEmail, { loginEmail: req.user.email, alertConfig: saved })) {
+        return res.status(403).json({
+          error: 'This alert email is not verified. Verify it with the code sent to that address before sending a test email.',
+          code: 'ALERT_EMAIL_UNVERIFIED',
+        });
+      }
+    }
     const deliveries = await sendConfiguredNotification(settings, { name: 'Notification test', url: 'https://example.com', userId: req.user.id }, 'test');
     res.json({ message: `Test notification sent via ${deliveries.join(', ')}.`, deliveries });
   } catch (error) {
@@ -194,7 +267,7 @@ router.post('/api/alert-config/test', requireAuth, async (req, res) => {
   }
 });
 
-router.post('/api/alert-config/send-otp', requireAuth, async (req, res) => {
+router.post('/api/alert-config/send-otp', requireAuth, otpLimiter, async (req, res) => {
   try {
     const { email: alterEmail } = req.body || {};
     if (typeof alterEmail !== 'string' || !alterEmail.trim()) {
@@ -227,6 +300,7 @@ router.post('/api/alert-config/send-otp', requireAuth, async (req, res) => {
     await AlertConfig.findOneAndUpdate({ userId: req.user.id }, {
       alterEmail: trimmedEmail,
       alterEmailVerified: false,
+      alertEmailVerified: isVerifiedAlertEmail(saved.alertEmail, { loginEmail: req.user.email, alertConfig: { alterEmail: trimmedEmail, alterEmailVerified: false } }),
       otpCode: otpHash,
       otpExpiry,
       otpAttempts: 0,
@@ -258,7 +332,7 @@ router.post('/api/alert-config/send-otp', requireAuth, async (req, res) => {
   }
 });
 
-router.post('/api/alert-config/verify-otp', requireAuth, async (req, res) => {
+router.post('/api/alert-config/verify-otp', requireAuth, otpLimiter, async (req, res) => {
   try {
     const { email: alterEmail, otp } = req.body || {};
     if (typeof alterEmail !== 'string' || !alterEmail.trim()) {
@@ -295,6 +369,7 @@ router.post('/api/alert-config/verify-otp', requireAuth, async (req, res) => {
     const isMatch = saved.otpCode === hashOtp(trimmedOtp);
     if (isMatch) {
       updateValues.alterEmailVerified = true;
+      updateValues.alertEmailVerified = isVerifiedAlertEmail(saved.alertEmail, { loginEmail: req.user.email, alertConfig: { alterEmail: saved.alterEmail, alterEmailVerified: true } });
       updateValues.otpCode = '';
       updateValues.otpExpiry = null;
       updateValues.otpAttempts = 0;
@@ -320,7 +395,7 @@ router.post('/api/alert-config/verify-otp', requireAuth, async (req, res) => {
   }
 });
 
-router.post('/api/alert-config/resend-otp', requireAuth, async (req, res) => {
+router.post('/api/alert-config/resend-otp', requireAuth, otpLimiter, async (req, res) => {
   try {
     const { email: alterEmail } = req.body || {};
     if (typeof alterEmail !== 'string' || !alterEmail.trim()) {
@@ -363,6 +438,7 @@ router.post('/api/alert-config/resend-otp', requireAuth, async (req, res) => {
         otpLockedUntil: null,
         otpResendCooldownUntil,
         alterEmailVerified: false,
+        alertEmailVerified: isVerifiedAlertEmail(saved.alertEmail, { loginEmail: req.user.email, alertConfig: { alterEmail: trimmedEmail, alterEmailVerified: false } }),
       },
       { new: true, runValidators: true }
     );
@@ -856,33 +932,58 @@ router.get('/api/results/latest', requireAuth, async (req, res) => {
   }
 });
 
-router.post('/api/scan', requireAuth, (req, res) => {
+// Constant-time check of `Authorization: Bearer <CRON_SECRET>`.
+// Fails closed when CRON_SECRET is unset or empty.
+const isAuthorizedCronRequest = (req) => {
+  const secret = process.env.CRON_SECRET;
+  if (typeof secret !== 'string' || !secret.trim()) return false;
+  const provided = req.get('authorization');
+  if (typeof provided !== 'string' || !provided) return false;
+  const expectedBuf = Buffer.from(`Bearer ${secret}`, 'utf8');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  if (providedBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
+};
+
+// A global scan covers every user's sites, so it is restricted to the scheduler
+// (CRON_SECRET). Missing credentials get 401; any other bearer token, including a
+// normal user's session token, gets 403 so the client does not treat it as a logout.
+const requireCronSecret = (req, res, next) => {
+  if (isAuthorizedCronRequest(req)) return next();
+  logger.warn(`Rejected unauthorized scan request ${req.method} ${req.originalUrl}`);
+  if (!req.get('authorization')) return res.status(401).json({ error: 'Unauthorized' });
+  return res.status(403).json({ error: 'Forbidden: global scans are restricted to the scheduler.' });
+};
+
+// Runs the full cycle and waits for it: on serverless the function may be frozen
+// as soon as a response is sent, so the response must come after the work.
+const runGlobalScan = async (req, res) => {
   if (isRunning()) {
     return res.status(409).json({ error: 'A scan cycle is already running.' });
   }
 
-  triggerManualScan(config).catch((error) => {
-    console.error('[api] Manual scan failed:', error.message);
-  });
-
-  return res.status(202).json({ status: 'scan triggered' });
-});
-
-router.post('/api/cron', (req, res) => {
-  if (req.get('x-vercel-cron') !== '1') {
-    return res.status(401).json({ error: 'Unauthorized cron request' });
+  try {
+    const summary = await triggerManualScan(config);
+    if (!summary) {
+      return res.status(409).json({ error: 'A scan cycle is already running.' });
+    }
+    const { checked, down, failed, skippedDueToLimit, durationMs, error } = summary;
+    if (error) {
+      logger.error(`Global scan failed: ${error}`);
+      return res.status(500).json({ ok: false, error: 'Scan cycle failed', checked, failed, skippedDueToLimit, durationMs });
+    }
+    return res.status(200).json({ ok: true, checked, down, skippedDueToLimit, failed, durationMs });
+  } catch (error) {
+    logger.error(`Global scan failed: ${error.message}`);
+    return sendError(res, 500, 'Scan cycle failed');
   }
+};
 
-  if (isRunning()) {
-    return res.status(409).json({ error: 'A scan cycle is already running.' });
-  }
-
-  triggerManualScan(config).catch((error) => {
-    console.error('[cron] Scan cycle failed:', error.message);
-  });
-
-  return res.status(202).json({ status: 'cron scan triggered' });
-});
+// Vercel Cron invokes the path with GET and sends `Authorization: Bearer $CRON_SECRET`;
+// POST is kept for external schedulers (Docker / Node hosting).
+router.get('/api/cron', requireCronSecret, runGlobalScan);
+router.post('/api/cron', requireCronSecret, runGlobalScan);
+router.post('/api/scan', requireCronSecret, runGlobalScan);
 
 router.get('/api/scan/status', requireAuth, (req, res) => {
   res.json({

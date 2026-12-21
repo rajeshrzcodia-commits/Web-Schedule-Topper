@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Mail, Globe, Calendar, Clock, Play, Save } from 'lucide-react';
 import './NewCheck.css';
-import { createTarget, triggerScan, getScanStatus, fetchLatestResults } from '../api/endpoints';
+import { createTarget, scanPublicUrl } from '../api/endpoints';
 import { ApiError } from '../api/client';
 
 const FREQUENCIES = [
@@ -122,17 +122,6 @@ export default function NewCheck() {
     }
   };
 
-  const pollScanStatus = async (maxAttempts = 30) => {
-    for (let i = 0; i < maxAttempts; i++) {
-      const status = await getScanStatus();
-      if (!status.running) {
-        return status;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-    }
-    throw new Error('Scan did not complete within the timeout period.');
-  };
-
   const handleQuickTest = async (e) => {
     e.preventDefault();
     setIsTesting(true);
@@ -148,31 +137,16 @@ export default function NewCheck() {
     setSiteUrlError(null);
 
     try {
-      await triggerScan();
-      await pollScanStatus();
-      const data = await fetchLatestResults();
-      const results = Array.isArray(data?.results) ? data.results.filter(Boolean) : [];
-      const match = results.find((r) => r.url === siteUrl.trim());
-
-      if (match) {
-        setLastTestResult({
-          url: match.url,
-          status: match.status,
-          statusCode: match.statusCode,
-          responseTimeMs: match.responseTimeMs,
-          error: match.error,
-          timestamp: match.timestamp,
-        });
-      } else {
-        setLastTestResult({
-          url: siteUrl.trim(),
-          status: 'unknown',
-          statusCode: null,
-          responseTimeMs: null,
-          error: 'No scan result available yet.',
-          timestamp: new Date().toISOString(),
-        });
-      }
+      // Checks only the entered URL; it never triggers a scan of saved schedules.
+      const result = await scanPublicUrl(siteUrl.trim());
+      setLastTestResult({
+        url: result?.url || siteUrl.trim(),
+        status: typeof result?.status === 'string' ? result.status.toLowerCase() : 'unknown',
+        statusCode: result?.statusCode || null,
+        responseTimeMs: typeof result?.responseTimeMs === 'number' ? result.responseTimeMs : null,
+        error: result?.error || null,
+        timestamp: result?.checkedAt || new Date().toISOString(),
+      });
     } catch (error) {
       if (error instanceof ApiError) {
         setTestError(error?.message || 'Quick test failed. Please try again.');

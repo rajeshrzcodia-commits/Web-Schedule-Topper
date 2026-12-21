@@ -2,29 +2,7 @@ const dns = require('node:dns').promises;
 const http = require('node:http');
 const https = require('node:https');
 const net = require('node:net');
-
-const blockedIpv4 = new net.BlockList();
-[
-  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
-  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24],
-  ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24],
-  ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4],
-].forEach(([subnet, prefix]) => blockedIpv4.addSubnet(subnet, prefix, 'ipv4'));
-
-const globalIpv6 = new net.BlockList();
-globalIpv6.addSubnet('2000::', 3, 'ipv6');
-const blockedIpv6 = new net.BlockList();
-[
-  ['2000::', 20], ['2001::', 23], ['2001:db8::', 32], ['2002::', 16],
-  ['3fff::', 20], ['64:ff9b::', 96], ['64:ff9b:1::', 48],
-].forEach(([subnet, prefix]) => blockedIpv6.addSubnet(subnet, prefix, 'ipv6'));
-
-const isPublicAddress = (address) => {
-  const family = net.isIP(address);
-  if (family === 4) return !blockedIpv4.check(address, 'ipv4');
-  if (family === 6) return globalIpv6.check(address, 'ipv6') && !blockedIpv6.check(address, 'ipv6');
-  return false;
-};
+const { isPublicAddress } = require('../utils/urlSecurity');
 
 const validateWebhookUrl = (value, { field = 'webhookUrl', slack = false } = {}) => {
   if (typeof value !== 'string' || !value.trim()) return `${field} is required`;

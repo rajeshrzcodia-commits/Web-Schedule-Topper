@@ -430,6 +430,9 @@ export default function AlertConfig() {
     }
   };
   const defaultEmail = (user && user.email) || DEFAULT_EMAIL;
+  // The login email is verified by default; any other address needs OTP verification (enforced server-side too).
+  const alertEmailIsVerified = !isAlterEmailDifferent(email) || otpVerified;
+  const testBlockedByVerification = emailEnabled && !alertEmailIsVerified;
   return (
     <div className="alertconfig-page">
       <div className="alertconfig-container">
@@ -499,6 +502,14 @@ export default function AlertConfig() {
                     disabled={!emailEnabled}
                   />
                 </div>
+                {email.trim() && (
+                  <span
+                    className={`alertconfig-verify-badge ${alertEmailIsVerified ? 'is-verified' : 'is-unverified'}`}
+                    role="status"
+                  >
+                    {alertEmailIsVerified ? 'Verified' : 'Unverified — Verification required'}
+                  </span>
+                )}
                 <p className="alertconfig-channel-hint">
                   Default registered email: {defaultEmail}
                 </p>
@@ -689,7 +700,8 @@ export default function AlertConfig() {
             <button
               type="button"
               className="alertconfig-btn-test"
-              disabled={isTesting}
+              disabled={isTesting || testBlockedByVerification}
+              title={testBlockedByVerification ? 'Verify the alert email before sending a test notification.' : undefined}
               onClick={handleTestNotifications}
             >
               {isTesting ? 'Sending test notification...' : 'Test Notifications'}

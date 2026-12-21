@@ -68,9 +68,10 @@ export default function LiveMonitor() {
           try {
             await triggerScan();
           } catch (scanError) {
-            // A create-triggered scan may have started between the status read
-            // and this request. The existing scan will still resolve statuses.
-            if (!(scanError instanceof ApiError && scanError.status === 409)) {
+            // 409: a create-triggered scan may have started between the status read
+            // and this request. 403: global scans are scheduler-only; new sites get
+            // their own initial scan on creation. Either way statuses still resolve.
+            if (!(scanError instanceof ApiError && (scanError.status === 409 || scanError.status === 403))) {
               if (!cancelled) {
                 setError(scanError instanceof ApiError
                   ? scanError.message || 'Failed to start site check.'

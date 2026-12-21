@@ -31,6 +31,9 @@ app.use(cors({
   credentials: false,
 }));
 
+// Razorpay webhook signatures cover the exact raw bytes, so keep that one body as a Buffer.
+// body-parser skips already-parsed requests, so express.json below leaves it untouched.
+app.use('/api/billing/webhook', express.raw({ type: '*/*', limit: '1mb' }));
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: false }));
 

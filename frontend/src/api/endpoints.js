@@ -85,8 +85,14 @@ export const fetchLatestResults = () => apiClient.get('/api/results/latest');
 // Scan control
 // ---------------------------------------------------------------------------
 
-/** Trigger a manual scan cycle (returns 202 immediately; scan runs async). */
+/**
+ * Trigger a global scan cycle. Restricted to the scheduler (CRON_SECRET) on the
+ * backend; normal user sessions receive 403.
+ */
 export const triggerScan = () => apiClient.post('/api/scan');
+
+/** Check a single URL once (no account data involved). */
+export const scanPublicUrl = (url) => apiClient.post('/api/public/scan-url', { url });
 
 /** Get current scan status (running / interval cron). */
 export const getScanStatus = () => apiClient.get('/api/scan/status');
@@ -103,6 +109,12 @@ export const loginUser = (payload) => apiClient.post('/api/auth/login', payload)
 
 /** Login with Google ID token (credential). */
 export const loginWithGoogle = (payload) => apiClient.post('/api/auth/google', payload);
+
+/** Request a password reset link (always resolves with a generic message). */
+export const requestPasswordReset = (email) => apiClient.post('/api/auth/forgot-password', { email });
+
+/** Set a new password using the token from the reset link. */
+export const resetPassword = (token, password) => apiClient.post('/api/auth/reset-password', { token, password });
 
 /** Get current authenticated user (protected). */
 export const fetchCurrentUser = () => apiClient.get('/api/auth/me');

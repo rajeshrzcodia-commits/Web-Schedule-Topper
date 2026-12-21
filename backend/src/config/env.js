@@ -109,9 +109,14 @@ const config = {
       }
       usdInrRate = DEFAULT_USD_INR_RATE;
     }
+    const webhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
+    if (!webhookSecret) {
+      console.warn('[env] Warning: RAZORPAY_WEBHOOK_SECRET is not set; /api/billing/webhook rejects all events.');
+    }
     return {
       keyId,
       keySecret,
+      webhookSecret,
       enabled: Boolean(keyId && keySecret),
       testMode: keyId.startsWith('rzp_test_'),
       currency,

@@ -2,8 +2,25 @@ const axios = require('axios');
 const axiosRetry = require('axios-retry').default;
 const { createLogger } = require('../config/logger');
 const { config } = require('../config/env');
+const {
+  checkUrlSafety,
+  allowLocalTargets,
+  isDisallowedError,
+  createSafeLookup,
+  createRedirectGuard,
+} = require('../utils/urlSecurity');
 
 const logger = createLogger('uptime');
+
+const DISALLOWED_TARGET_ERROR = 'Blocked: URL resolves to a private, internal or otherwise non-public address';
+
+// SSRF guards applied to every request and every redirect hop.
+const strictGuards = { lookup: createSafeLookup(), beforeRedirect: createRedirectGuard() };
+// Only used when ALLOW_LOCAL_TARGETS=true outside production (see utils/urlSecurity).
+const localGuards = {
+  lookup: createSafeLookup({ allowLocal: true }),
+  beforeRedirect: createRedirectGuard({ allowLocal: true }),
+};
 
 const client = axios.create({
   headers: {
@@ -12,12 +29,16 @@ const client = axios.create({
   },
   validateStatus: (status) => status < 500,
   maxRedirects: 5,
+  // Never route through an environment proxy: the proxy would resolve the target
+  // itself and bypass the DNS-rebinding guard.
+  proxy: false,
 });
 
 axiosRetry(client, {
   retries: config.scan.maxRetries,
   retryDelay: axiosRetry.exponentialDelay,
   retryCondition: (error) => {
+        if (isDisallowedError(error)) return false;
         if (axiosRetry.isNetworkOrIdempotentRequestError(error)) return true;
         if (error.response && error.response.status >= 500) return true;
     return false;
@@ -31,12 +52,27 @@ const checkUrl = async (url, options = {}) => {
     maxRetries = config.scan.maxRetries,
     expectedStatusCode,
   } = options;
+  const allowLocal = allowLocalTargets();
+
+  // Node skips custom DNS lookup for IP-literal hosts, so check the URL itself first.
+  // This also covers targets saved before the SSRF guard existed.
+  if (!checkUrlSafety(url, { allowLocal }).valid) {
+    logger.warn(`Blocked check of disallowed target URL: ${url}`);
+    return {
+      status: 'down',
+      statusCode: null,
+      responseTimeMs: 0,
+      error: DISALLOWED_TARGET_ERROR,
+    };
+  }
+
   const startTime = process.hrtime.bigint();
 
   try {
     const response = await client.get(url, {
       timeout: timeoutMs,
       'axios-retry': { retries: maxRetries },
+      ...(allowLocal ? localGuards : strictGuards),
     });
 
     const endTime = process.hrtime.bigint();
@@ -61,7 +97,9 @@ const checkUrl = async (url, options = {}) => {
     const statusCode = error.response ? error.response.status : null;
 
     let message;
-    if (statusCode !== null) {
+    if (isDisallowedError(error)) {
+      message = DISALLOWED_TARGET_ERROR;
+    } else if (statusCode !== null) {
       message = `Unexpected status code: ${statusCode}`;
     } else if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') {
       message = 'Request timed out';

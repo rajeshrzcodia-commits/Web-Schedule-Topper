@@ -8,6 +8,7 @@ const { createLogger } = require('../config/logger');
 const { fetchTargetsFromCsv } = require('./csvService');
 const { checkTargets } = require('./uptimeService');
 const { sendAlert, recordEmailEvent, sendConfiguredNotification, notificationReceiptKey } = require('./emailService');
+const { getEffectivePlan } = require('../config/plans');
 
 const logger = createLogger('scheduler');
 const isValidEmail = (value) => typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
@@ -25,6 +26,60 @@ const FREQUENCY_MINUTES = {
 };
 
 const DEFAULT_FREQUENCY_MINUTES = 1440;
+
+// Sites are checked in small batches so a cycle stays within serverless time/memory
+// limits and does not flood upstream servers. SCAN_CONCURRENCY is clamped to 1-10.
+const MAX_SCAN_BATCH_SIZE = 10;
+const DEFAULT_SCAN_BATCH_SIZE = 5;
+const resolveBatchSize = (configured) => {
+  const value = Number(configured);
+  if (!Number.isInteger(value) || value < 1) return DEFAULT_SCAN_BATCH_SIZE;
+  return Math.min(value, MAX_SCAN_BATCH_SIZE);
+};
+
+async function* checkTargetsInBatches(targets, options) {
+  const { batchSize, ...checkOptions } = options;
+  for (let i = 0; i < targets.length; i += batchSize) {
+    const batch = targets.slice(i, i + batchSize);
+    const results = await checkTargets(batch, { ...checkOptions, concurrency: batch.length });
+    yield* results;
+  }
+}
+
+/**
+ * Enforce each owner's effective plan (expired paid plans fall back to Free) at scan time.
+ * Only the owner's first `siteLimit` active sites, oldest first, are scanned; the rest are
+ * skipped, never modified or deleted, until the plan is upgraded or renewed.
+ * Targets without an owner (e.g. legacy/CSV) are not plan-limited.
+ */
+const applyPlanSiteLimits = async (activeTargets, owners, { targetId = null, now = new Date() } = {}) => {
+  const ownersById = new Map(owners.map((owner) => [String(owner._id), owner]));
+  const ownerIds = [...new Set(activeTargets.map((t) => String(t.userId || '')).filter(Boolean))];
+
+  // A single-target scan must be ranked against all of its owner's active sites.
+  const ranking = targetId && ownerIds.length
+    ? await Target.find({ active: true, userId: { $in: ownerIds } })
+      .sort({ createdAt: 1, _id: 1 })
+      .select('_id userId')
+      .lean()
+    : activeTargets;
+
+  const allowedIds = new Set();
+  const usedByOwner = new Map();
+  for (const target of ranking) {
+    const ownerId = String(target.userId || '');
+    if (!ownerId) continue;
+    const { siteLimit } = getEffectivePlan(ownersById.get(ownerId), now);
+    const used = usedByOwner.get(ownerId) || 0;
+    if (used < siteLimit) {
+      allowedIds.add(String(target._id));
+      usedByOwner.set(ownerId, used + 1);
+    }
+  }
+
+  const allowed = activeTargets.filter((t) => !t.userId || allowedIds.has(String(t._id)));
+  return { allowed, skipped: activeTargets.length - allowed.length };
+};
 
 const parseScheduleTime = (scheduleTime = '00:00') => {
   const time = String(scheduleTime).trim();
@@ -207,9 +262,12 @@ const runScanCycle = async (config, options = {}) => {
 
   if (isRunning) {
     logger.warn('Scan cycle already running; skipping this tick.');
-    return;
+    return null;
   }
   isRunning = true;
+
+  const startedAt = Date.now();
+  const summary = { checked: 0, down: 0, failed: 0, skippedDueToLimit: 0, durationMs: 0, error: null };
 
   try {
     logger.info('Starting scan cycle...');
@@ -257,16 +315,28 @@ const runScanCycle = async (config, options = {}) => {
       if (targetId) {
         targetFilter._id = targetId;
       }
-      const activeTargets = await Target.find(targetFilter).lean();
-      const userIds = [...new Set(activeTargets.map((target) => String(target.userId || '')).filter(Boolean))];
+      const foundTargets = await Target.find(targetFilter).sort({ createdAt: 1, _id: 1 }).lean();
+      const userIds = [...new Set(foundTargets.map((target) => String(target.userId || '')).filter(Boolean))];
       const savedConfigs = userIds.length ? await AlertConfig.find({ userId: { $in: userIds } }).lean() : [];
       let owners = [];
+      let ownersResolved = true;
       if (userIds.length) {
         try {
-          owners = await User.find({ _id: { $in: userIds } }).select('email').lean();
+          owners = await User.find({ _id: { $in: userIds } }).select('email plan planExpiresAt').lean();
         } catch (ownerLookupError) {
-          logger.warn(`Could not resolve target owner emails: ${ownerLookupError.message}`);
+          ownersResolved = false;
+          logger.warn(`Could not resolve target owners: ${ownerLookupError.message}`);
         }
+      }
+      let activeTargets = foundTargets;
+      if (ownersResolved) {
+        const { allowed, skipped } = await applyPlanSiteLimits(foundTargets, owners, { targetId });
+        activeTargets = allowed;
+        summary.skippedDueToLimit = skipped;
+        if (skipped > 0) logger.info(`Skipped ${skipped} target(s) beyond their owner's plan site limit.`);
+      } else {
+        // Fail open on a transient lookup error rather than silently stop monitoring paid users.
+        logger.warn('Plan site limits not enforced this cycle: target owners could not be resolved.');
       }
       alertConfigs = new Map(savedConfigs.map((item) => [String(item.userId), item]));
       const ownerEmails = new Map(owners.map((owner) => [String(owner._id), typeof owner.email === 'string' ? owner.email.trim() : '']));
@@ -321,7 +391,7 @@ const runScanCycle = async (config, options = {}) => {
       } else {
         logger.warn('No valid targets found in CSV; nothing to scan.');
       }
-      return;
+      return summary;
     }
 
     const now = new Date();
@@ -331,22 +401,23 @@ const runScanCycle = async (config, options = {}) => {
 
     if (targets.length === 0) {
       logger.info('No targets due for scan at this time.');
-      return;
+      return summary;
     }
 
-    const results = await checkTargets(targets, {
+    const results = checkTargetsInBatches(targets, {
       timeoutMs: config.scan.timeoutMs,
       maxRetries: targetId ? 0 : config.scan.maxRetries,
-      concurrency: config.scan.concurrency,
+      batchSize: resolveBatchSize(config.scan.concurrency),
     });
-    logger.info(`Completed ${results.length} uptime check(s).`);
 
     const configuredThreshold = config.scan.consecutiveFailureThreshold;
     const threshold = Number.isInteger(configuredThreshold) && configuredThreshold > 0
       ? configuredThreshold
       : 3;
 
-    for (const result of results) {
+    for await (const result of results) {
+      summary.checked += 1;
+      if (result.status === 'down') summary.down += 1;
       try {
         const previousResult = await getPreviousState(result.url, result.userId);
         const consecutiveFailures = computeConsecutiveFailures(
@@ -360,6 +431,7 @@ const runScanCycle = async (config, options = {}) => {
 
         const persistedResult = await persistResult(resultWithMeta, consecutiveFailures, triggerSource);
         if (!persistedResult) {
+          summary.failed += 1;
           logger.warn(`Skipping notifications for ${result.url}: scan state was not persisted, so transition delivery cannot be made restart-safe.`);
           continue;
         }
@@ -536,16 +608,21 @@ const runScanCycle = async (config, options = {}) => {
           }
         }
       } catch (error) {
+        summary.failed += 1;
         logger.error(
           `Error while processing ${result.url}: ${error.message}`
         );
       }
     }
 
-    logger.info('Scan cycle completed.');
+    logger.info(`Scan cycle completed: ${summary.checked} checked, ${summary.down} down, ${summary.failed} failed, ${summary.skippedDueToLimit} skipped due to plan limit.`);
+    return summary;
   } catch (error) {
+    summary.error = error.message;
     logger.error(`Scan cycle failed: ${error.message}`);
+    return summary;
   } finally {
+    summary.durationMs = Date.now() - startedAt;
     isRunning = false;
     if (pendingTargetScans.size > 0) {
       const targetIds = [...pendingTargetScans];
@@ -643,6 +720,8 @@ module.exports = {
   triggerTargetScan,
   clearTargetRuntimeState,
   runScanCycle,
+  applyPlanSiteLimits,
+  resolveBatchSize,
   determineAlertType,
   computeConsecutiveFailures,
   isRunning: () => isRunning,

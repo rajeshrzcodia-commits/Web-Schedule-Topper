@@ -621,3 +621,33 @@
     justify-content: center;
   }
 }
+
+/* Alert email verification status (H4) */
+.alertconfig-verify-badge {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  width: fit-content;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.alertconfig-verify-badge.is-verified {
+  background: var(--history-tab-active-bg, #ECF7F2);
+  border-color: var(--brand, #127854);
+  color: var(--brand, #127854);
+}
+
+.alertconfig-verify-badge.is-unverified {
+  background: var(--danger-surface, #FEF2F2);
+  border-color: var(--danger-border, #FECACA);
+  color: #B91C1C;
+}
+
+[data-theme="dark"] .alertconfig-verify-badge.is-unverified {
+  color: #FCA5A5;
+}

@@ -229,6 +229,13 @@
 .auth-google-note { width: 100%; font-size: 13px; color: var(--muted); margin: 2px 0; }
 .auth-error-banner { width: 100%; background: var(--error-bg); border: 1px solid var(--error-border); color: var(--error-ink); font-size: 13px; font-weight: 500; padding: 10px 14px; border-radius: 10px; text-align: left; }
 .auth-loading { font-size: 16px; color: var(--muted); font-weight: 600; }
+/* Forgot / reset password (theme-aware via the variables above) */
+.auth-hint { width: 100%; font-size: 14px; color: var(--muted); margin: -4px 0 2px; }
+.auth-success-banner { width: 100%; background: var(--focus); border: 1px solid var(--brand); color: var(--ink); font-size: 13px; font-weight: 500; padding: 10px 14px; border-radius: 10px; text-align: left; }
+.auth-password-rules { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+.auth-password-rules span { display: inline-flex; align-items: center; gap: 4px; }
+.auth-password-rules .is-satisfied { color: var(--ink); font-weight: 700; }
+.auth-link-button { display: flex; align-items: center; justify-content: center; text-decoration: none; }
 .footer-text { margin-top: 8px; font-size: 14px; color: var(--ink); }
 .footer-text a { color: var(--brand); text-decoration: none; font-weight: 600; }
 .footer-text a:hover { color: var(--brand-hover); text-decoration: underline; }

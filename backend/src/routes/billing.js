@@ -3,6 +3,7 @@ const User = require('../models/User');
 const Target = require('../models/Target');
 const PaymentOrder = require('../models/PaymentOrder');
 const { requireAuth } = require('../middleware/authMiddleware');
+const { billingOrderLimiter } = require('../middleware/rateLimit');
 const { config } = require('../config/env');
 const { createLogger } = require('../config/logger');
 const {
@@ -19,6 +20,7 @@ const {
   getRazorpayClient,
   isRazorpayConfigured,
   verifyPaymentSignature,
+  verifyWebhookSignature,
   describeRazorpayError,
 } = require('../services/razorpayService');
 
@@ -52,6 +54,49 @@ const buildPlanState = async (user) => {
       planExpiresAt: user.planExpiresAt ? new Date(user.planExpiresAt).toISOString() : null,
     },
   };
+};
+
+// An order marked 'failed' (e.g. an earlier bad signature or transient error) can still
+// be paid once a valid payment is proven. Only 'paid' is terminal.
+const CLAIMABLE_ORDER_STATUSES = ['created', 'failed'];
+const WEBHOOK_PAYMENT_EVENTS = new Set(['payment.captured', 'order.paid']);
+
+/**
+ * Atomically claim an order as paid and apply its plan to the order's owner.
+ * Idempotent: if the order is already paid, nothing is extended and { applied: false } is returned.
+ */
+const applyPaidOrder = async (paymentOrder, paymentId) => {
+  const claimed = await PaymentOrder.findOneAndUpdate(
+    { _id: paymentOrder._id, status: { $in: CLAIMABLE_ORDER_STATUSES } },
+    { status: 'paid', razorpayPaymentId: paymentId, paidAt: new Date(), failureReason: '' },
+    { new: true }
+  );
+  if (!claimed) {
+    return { applied: false, user: await User.findById(paymentOrder.userId).lean() };
+  }
+
+  const plan = getPlan(claimed.planId);
+  try {
+    const user = await User.findById(claimed.userId).lean();
+    const now = new Date();
+    const renewFrom = user && user.plan === plan.id && user.planExpiresAt && new Date(user.planExpiresAt) > now
+      ? new Date(user.planExpiresAt)
+      : now;
+    const planExpiresAt = new Date(renewFrom.getTime() + plan.validityDays * DAY_MS);
+    const updatedUser = await User.findByIdAndUpdate(
+      claimed.userId,
+      { plan: plan.id, siteLimit: plan.siteLimit, planActivatedAt: now, planExpiresAt },
+      { new: true, lean: true, runValidators: true }
+    );
+    if (!updatedUser || updatedUser.plan !== plan.id || updatedUser.siteLimit !== plan.siteLimit) {
+      throw new Error('Plan update was not persisted');
+    }
+    return { applied: true, user: updatedUser, order: claimed, plan };
+  } catch (applyError) {
+    // Release the claim so verification or a webhook retry can apply it again.
+    await PaymentOrder.updateOne({ _id: claimed._id }, { status: 'created', failureReason: `Apply failed: ${applyError.message}` });
+    throw applyError;
+  }
 };
 
 const loadUser = async (req, res) => {
@@ -123,7 +168,7 @@ router.post('/free', requireAuth, async (req, res) => {
 });
 
 // POST /api/billing/orders — create a Razorpay order for a paid plan (server-priced).
-router.post('/orders', requireAuth, async (req, res) => {
+router.post('/orders', requireAuth, billingOrderLimiter, async (req, res) => {
   try {
     const plan = getPlan(req.body && req.body.planId);
     if (!plan) return sendError(res, 400, 'Unknown plan', 'INVALID_PLAN');
@@ -263,39 +308,11 @@ router.post('/verify', requireAuth, async (req, res) => {
       }
     }
 
-    // Claim the order atomically so concurrent verifications cannot apply the plan twice.
-    const claimed = await PaymentOrder.findOneAndUpdate(
-      { _id: paymentOrder._id, status: 'created' },
-      { status: 'paid', razorpayPaymentId: paymentId, paidAt: new Date(), failureReason: '' },
-      { new: true }
-    );
-    if (!claimed) {
-      const user = await loadUser(req, res);
-      if (!user) return undefined;
-      return res.json({ ok: true, alreadyApplied: true, planState: await buildPlanState(user) });
-    }
-
-    const plan = getPlan(claimed.planId);
-    let updatedUser;
-    try {
-      const user = await User.findById(req.user.id).lean();
-      const now = new Date();
-      const renewFrom = user && user.plan === plan.id && user.planExpiresAt && new Date(user.planExpiresAt) > now
-        ? new Date(user.planExpiresAt)
-        : now;
-      const planExpiresAt = new Date(renewFrom.getTime() + plan.validityDays * DAY_MS);
-      updatedUser = await User.findByIdAndUpdate(
-        req.user.id,
-        { plan: plan.id, siteLimit: plan.siteLimit, planActivatedAt: now, planExpiresAt },
-        { new: true, lean: true, runValidators: true }
-      );
-      if (!updatedUser || updatedUser.plan !== plan.id || updatedUser.siteLimit !== plan.siteLimit) {
-        throw new Error('Plan update was not persisted');
-      }
-    } catch (applyError) {
-      // Release the claim so the client can retry verification.
-      await PaymentOrder.updateOne({ _id: claimed._id }, { status: 'created', failureReason: `Apply failed: ${applyError.message}` });
-      throw applyError;
+    // Claim atomically (created or failed -> paid) so concurrent verify/webhook calls apply the plan once.
+    const { applied, user: updatedUser, order: claimed, plan } = await applyPaidOrder(paymentOrder, paymentId);
+    if (!applied) {
+      if (!updatedUser) return sendError(res, 404, 'User not found');
+      return res.json({ ok: true, alreadyApplied: true, planState: await buildPlanState(updatedUser) });
     }
 
     logger.info(
@@ -307,6 +324,62 @@ router.post('/verify', requireAuth, async (req, res) => {
   } catch (error) {
     logger.error(`Payment verification error: ${error.message}`);
     return sendError(res, 500, error.message);
+  }
+});
+
+// POST /api/billing/webhook — Razorpay server-to-server events (no user session).
+// req.body is the raw Buffer (see app.js) so the signature is checked over the exact bytes sent.
+// Activates the plan even if the browser closed before /verify ran.
+router.post('/webhook', async (req, res) => {
+  if (!config.razorpay.webhookSecret) {
+    logger.error('Rejected Razorpay webhook: RAZORPAY_WEBHOOK_SECRET is not configured.');
+    return sendError(res, 503, 'Payment webhook is not configured on the server.', 'WEBHOOK_NOT_CONFIGURED');
+  }
+  if (!verifyWebhookSignature(req.body, req.get('x-razorpay-signature'))) {
+    logger.warn('Rejected Razorpay webhook: missing or invalid x-razorpay-signature.');
+    return sendError(res, 400, 'Invalid webhook signature.', 'INVALID_SIGNATURE');
+  }
+
+  let event;
+  try {
+    event = JSON.parse(req.body.toString('utf8'));
+  } catch {
+    return sendError(res, 400, 'Invalid webhook payload.', 'INVALID_PAYLOAD');
+  }
+
+  const payment = event && event.payload && event.payload.payment && event.payload.payment.entity;
+  if (!event || !WEBHOOK_PAYMENT_EVENTS.has(event.event) || !payment || payment.status !== 'captured'
+    || typeof payment.id !== 'string' || typeof payment.order_id !== 'string') {
+    // Acknowledge events we do not act on so Razorpay does not retry them.
+    return res.json({ ok: true, ignored: true });
+  }
+
+  try {
+    const paymentOrder = await PaymentOrder.findOne({ razorpayOrderId: payment.order_id });
+    if (!paymentOrder) {
+      logger.warn(`Webhook ${event.event}: no PaymentOrder for order_id=${payment.order_id}; ignoring.`);
+      return res.json({ ok: true, ignored: true });
+    }
+    if (payment.amount !== paymentOrder.amount || payment.currency !== paymentOrder.currency) {
+      logger.error(`Webhook payment/order mismatch payment_id=${payment.id} order_id=${payment.order_id} payment=${payment.amount} ${payment.currency} order=${paymentOrder.amount} ${paymentOrder.currency}`);
+      return res.json({ ok: true, ignored: true });
+    }
+    if (paymentOrder.status === 'paid') {
+      if (paymentOrder.razorpayPaymentId !== payment.id) {
+        logger.warn(`Webhook: order_id=${payment.order_id} already paid by ${paymentOrder.razorpayPaymentId}; extra payment ${payment.id} not applied.`);
+      }
+      return res.json({ ok: true, alreadyApplied: true });
+    }
+
+    const { applied, user } = await applyPaidOrder(paymentOrder, payment.id);
+    if (applied) {
+      logger.info(`Webhook ${event.event} applied order_id=${payment.order_id} payment_id=${payment.id} plan=${user.plan} expiresAt=${new Date(user.planExpiresAt).toISOString()} user=${user._id}`);
+    }
+    return res.json({ ok: true, applied, alreadyApplied: !applied });
+  } catch (error) {
+    // Non-2xx makes Razorpay retry the delivery later.
+    logger.error(`Webhook processing error: ${error.message}`);
+    return sendError(res, 500, 'Webhook processing failed.');
   }
 });
 

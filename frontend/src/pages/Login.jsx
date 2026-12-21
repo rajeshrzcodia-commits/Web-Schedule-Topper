@@ -219,7 +219,7 @@ export default function Login() {
                 <div className="input-wrapper auth-input-wrapper"><input id="login-password" type={showPassword ? 'text' : 'password'} placeholder="Password" className={`field-input auth-field-input ${errors.password ? 'auth-field-input-error' : ''}`} value={password} onChange={(event) => { setPassword(event.target.value); if (errors.password) {setErrors({ ...errors, password: '' });} }} autoComplete="current-password" /><button type="button" className="password-toggle" onClick={() => setShowPassword(!showPassword)} aria-label={showPassword ? 'Hide password' : 'Show password'}>{showPassword ? <EyeOff size={18} strokeWidth={2.5} /> : <Eye size={18} strokeWidth={2.5} />}</button></div>
                 {errors.password && <p className="error-message auth-field-error">{errors.password}</p>}
               </div>
-              <div className="forgot-wrapper"><a href="#" className="forgot-link" onClick={(event) => event.preventDefault()}>Forgot Password?</a></div>
+              <div className="forgot-wrapper"><a href="/forgot-password" className="forgot-link" onClick={(event) => { event.preventDefault(); navigate('/forgot-password'); }}>Forgot Password?</a></div>
               {submitError && <div className="auth-error-banner" role="alert">{submitError}</div>}
               <button type="submit" className="btn-signin auth-btn-signin" disabled={isSubmitting}>{isSubmitting ? 'Signing in...' : 'Sign In'}</button>
             </form>

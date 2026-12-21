@@ -2,6 +2,7 @@ const axios = require('axios');
 const axiosRetry = require('axios-retry').default;
 const csv = require('csv-parser');
 const { createLogger } = require('../config/logger');
+const { checkUrlSafety, allowLocalTargets } = require('../utils/urlSecurity');
 
 const logger = createLogger('csv');
 
@@ -56,6 +57,16 @@ const validateTargetUrl = (rawUrl) => {
 
   if (!parsed.hostname) {
     return { valid: false, url: '', reason: 'missing hostname' };
+  }
+
+  // SSRF guard: reject localhost and non-public IP literals at save/import time.
+  // Hostnames that resolve to private IPs are blocked at request time by safeLookup.
+  if (!checkUrlSafety(parsed, { allowLocal: allowLocalTargets() }).valid) {
+    return {
+      valid: false,
+      url: '',
+      reason: 'URL must point to a public internet address (localhost, private, link-local and internal IPs are not allowed)',
+    };
   }
 
       const isSingleLabel =

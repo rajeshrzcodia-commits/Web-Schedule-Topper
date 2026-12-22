@@ -15,7 +15,10 @@ const verifyPassword = (password, storedHash) => {
   const [salt, key] = storedHash.split(':');
   if (!salt || !key) return false;
   const derivedKey = crypto.scryptSync(password, salt, 64);
-  return crypto.timingSafeEqual(Buffer.from(derivedKey.toString('hex')), Buffer.from(key));
+  const derivedBuf = Buffer.from(derivedKey.toString('hex'));
+  const storedBuf = Buffer.from(key);
+  if (derivedBuf.length !== storedBuf.length) return false;
+  return crypto.timingSafeEqual(derivedBuf, storedBuf);
 };
 
 const validatePassword = (password) => {

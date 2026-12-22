@@ -1,9 +1,13 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate, useOutletContext, useLocation } from 'react-router-dom';
 import { Clock, ChevronDown, Trash2 } from 'lucide-react';
-import { fetchTargets, fetchLatestResults, triggerScan, getScanStatus, deleteTarget } from '../api/endpoints';
+import { fetchTargets, fetchLatestResults, deleteTarget } from '../api/endpoints';
 import { ApiError } from '../api/client';
 import './LiveMonitor.css';
+
+// Polling while any monitor is "checking": every 4 s, giving up after this many attempts.
+const CHECKING_POLL_MS = 4000;
+const MAX_CHECKING_POLLS = 12;
 
 
 export default function LiveMonitor() {
@@ -16,6 +20,8 @@ export default function LiveMonitor() {
   const [undoItems, setUndoItems] = useState([]);
   const pendingDeletes = useRef(new Map());
   const deletedIds = useRef(new Set());
+  // IDs whose DELETE request is currently in flight, so the unmount flush never repeats it.
+  const inFlightDeletes = useRef(new Set());
   const mounted = useRef(true);
 
   const {
@@ -26,17 +32,22 @@ export default function LiveMonitor() {
 
   useEffect(() => {
     mounted.current = true;
-    let active = true;
-    loadLatest(() => active);
-    return () => { active = false; };
-  }, [location.pathname]);
-
-  useEffect(() => {
-    mounted.current = true;
+    const pendingMap = pendingDeletes.current;
+    const deletedSet = deletedIds.current;
+    const inFlightSet = inFlightDeletes.current;
     return () => {
       mounted.current = false;
-      pendingDeletes.current.forEach((pending) => clearTimeout(pending.timer));
-      pendingDeletes.current.clear();
+      // Leaving the page commits any delete still in its undo window instead of dropping it.
+      // Timers are cleared first so nothing fires twice; errors are swallowed (no setState after unmount).
+      pendingMap.forEach((pending, id) => {
+        clearTimeout(pending.timer);
+        // Already being deleted by its own timer: let that request finish instead of sending a duplicate.
+        if (inFlightSet.has(id)) {return;}
+        deleteTarget(id)
+          .then(() => { deletedSet.add(id); })
+          .catch(() => {});
+      });
+      pendingMap.clear();
     };
   }, []);
 
@@ -48,38 +59,22 @@ export default function LiveMonitor() {
     }
 
     let cancelled = false;
-    let scanTriggered = false;
+    let checkingPolls = 0;
     let timer;
 
     const refreshPendingStatuses = async () => {
+      // New sites get their own initial scan on creation (POST /api/scan is scheduler-only),
+      // so this loop only reads results; it never triggers a scan.
+      if (hasCheckingMonitors) {
+        checkingPolls += 1;
+      }
+      const pollLimitReached = hasCheckingMonitors && checkingPolls >= MAX_CHECKING_POLLS;
       try {
-        const resultsRequest = fetchLatestResults();
-        const scanStatusRequest = hasCheckingMonitors
-          ? getScanStatus()
-          : Promise.resolve({ running: true });
-        const [resultsData, scanStatus] = await Promise.all([resultsRequest, scanStatusRequest]);
+        const resultsData = await fetchLatestResults();
         const latestByUrl = new Map(
           (resultsData.results || []).filter((result) => result.url)
             .map((result) => [result.url, result])
         );
-
-        if (hasCheckingMonitors && !scanStatus.running && !scanTriggered) {
-          scanTriggered = true;
-          try {
-            await triggerScan();
-          } catch (scanError) {
-            // 409: a create-triggered scan may have started between the status read
-            // and this request. 403: global scans are scheduler-only; new sites get
-            // their own initial scan on creation. Either way statuses still resolve.
-            if (!(scanError instanceof ApiError && (scanError.status === 409 || scanError.status === 403))) {
-              if (!cancelled) {
-                setError(scanError instanceof ApiError
-                  ? scanError.message || 'Failed to start site check.'
-                  : 'Failed to start site check.');
-              }
-            }
-          }
-        }
 
         if (cancelled) {
           return;
@@ -97,14 +92,26 @@ export default function LiveMonitor() {
               lastResultTimestamp: result.timestamp,
             };
           }
+          // Out of attempts with no result yet: stop fast polling and show "Pending".
+          // The slower background refresh below still resolves it once a result lands.
+          if (pollLimitReached && monitor.status === 'checking') {
+            return { ...monitor, status: 'pending' };
+          }
           return monitor;
         }));
       } catch {
         // Keep showing the last confirmed result if a background refresh fails.
+        if (pollLimitReached && !cancelled) {
+          setMonitors((current) => current.map((monitor) => (
+            monitor.status === 'checking' ? { ...monitor, status: 'pending' } : monitor
+          )));
+        }
       }
 
-      if (!cancelled) {
-        timer = setTimeout(refreshPendingStatuses, hasCheckingMonitors ? 500 : 3000);
+      // Once the limit flips monitors to "pending", hasCheckingMonitors changes and this
+      // effect restarts on the idle interval, so no further fast poll is scheduled here.
+      if (!cancelled && !pollLimitReached) {
+        timer = setTimeout(refreshPendingStatuses, hasCheckingMonitors ? CHECKING_POLL_MS : 3000);
       }
     };
 
@@ -123,7 +130,7 @@ export default function LiveMonitor() {
     };
   }, [setAvailableSchedules]);
 
-  const loadLatest = async (isActive = () => true) => {
+  const loadLatest = useCallback(async (isActive = () => true) => {
     setIsLoading(true);
     setError(null);
     try {
@@ -202,7 +209,14 @@ export default function LiveMonitor() {
         setIsLoading(false);
       }
     }
-  };
+  }, [setAvailableSchedules]);
+
+  useEffect(() => {
+    mounted.current = true;
+    let active = true;
+    loadLatest(() => active);
+    return () => { active = false; };
+  }, [location.pathname, loadLatest]);
 
   const handleDelete = (monitor) => setDeleteConfirmation(monitor);
 
@@ -218,14 +232,17 @@ export default function LiveMonitor() {
     const pending = { monitor, timer: null };
     pending.timer = setTimeout(async () => {
       if (!pendingDeletes.current.has(id)) {return;}
+      inFlightDeletes.current.add(id);
       try {
         await deleteTarget(id);
+        inFlightDeletes.current.delete(id);
         deletedIds.current.add(id);
         pendingDeletes.current.delete(id);
         if (mounted.current) {
           setUndoItems((current) => current.filter((item) => item.id !== id));
         }
       } catch (deleteError) {
+        inFlightDeletes.current.delete(id);
         pendingDeletes.current.delete(id);
         if (mounted.current) {
           setMonitors((current) => current.some((item) => String(item.id) === id) ? current : [...current, monitor].sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0)));
@@ -257,6 +274,9 @@ export default function LiveMonitor() {
     }
     if (status === 'down') {
       return 'DOWN';
+    }
+    if (status === 'pending') {
+      return 'Pending';
     }
     return 'Checking...';
   };
@@ -324,7 +344,7 @@ export default function LiveMonitor() {
                     <td>{m.scheduleTime}</td>
                     <td className="live-monitor-email-cell">{m.alertEmail}</td>
                     <td>
-                      <span className={`live-monitor-badge live-monitor-badge-${m.status}`}>
+                      <span className={`live-monitor-badge live-monitor-badge-${m.status === 'pending' ? 'checking' : m.status}`}>
                         {statusLabel(m.status)}
                       </span>
                     </td>

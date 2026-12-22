@@ -77,16 +77,31 @@ const applyPaidOrder = async (paymentOrder, paymentId) => {
 
   const plan = getPlan(claimed.planId);
   try {
-    const user = await User.findById(claimed.userId).lean();
     const now = new Date();
-    const renewFrom = user && user.plan === plan.id && user.planExpiresAt && new Date(user.planExpiresAt) > now
-      ? new Date(user.planExpiresAt)
-      : now;
-    const planExpiresAt = new Date(renewFrom.getTime() + plan.validityDays * DAY_MS);
-    const updatedUser = await User.findByIdAndUpdate(
-      claimed.userId,
-      { plan: plan.id, siteLimit: plan.siteLimit, planActivatedAt: now, planExpiresAt },
-      { new: true, lean: true, runValidators: true }
+    // Single atomic pipeline update: concurrent paid orders extend one after another from the
+    // stored expiry, and remaining days of any active paid plan (renewal or plan change) carry over.
+    const updatedUser = await User.findOneAndUpdate(
+      { _id: claimed.userId },
+      [{
+        $set: {
+          plan: plan.id,
+          siteLimit: plan.siteLimit,
+          planActivatedAt: now,
+          planExpiresAt: {
+            $add: [
+              {
+                $cond: [
+                  { $and: [{ $ne: ['$plan', FREE_PLAN_ID] }, { $gt: ['$planExpiresAt', now] }] },
+                  '$planExpiresAt',
+                  now,
+                ],
+              },
+              plan.validityDays * DAY_MS,
+            ],
+          },
+        },
+      }],
+      { new: true, lean: true }
     );
     if (!updatedUser || updatedUser.plan !== plan.id || updatedUser.siteLimit !== plan.siteLimit) {
       throw new Error('Plan update was not persisted');
@@ -289,8 +304,14 @@ router.post('/verify', requireAuth, async (req, res) => {
     // Defense in depth: confirm the payment with Razorpay and capture it if only authorized.
     const razorpay = getRazorpayClient();
     if (razorpay) {
+      let payment = null;
       try {
-        const payment = await razorpay.payments.fetch(paymentId);
+        payment = await razorpay.payments.fetch(paymentId);
+      } catch (rzpError) {
+        // Only a failed lookup falls back to the signature, which already proves the payment for this order.
+        logger.warn(`Could not fetch payment ${paymentId} (signature valid, continuing): ${describeRazorpayError(rzpError)}`);
+      }
+      if (payment) {
         if (payment.order_id !== orderId || payment.amount !== paymentOrder.amount || payment.currency !== paymentOrder.currency) {
           logger.error(`Payment/order mismatch payment_id=${paymentId} order_id=${orderId} payment=${payment.amount} ${payment.currency} order=${paymentOrder.amount} ${paymentOrder.currency}`);
           return sendError(res, 400, 'Payment does not match the order.', 'PAYMENT_MISMATCH');
@@ -299,12 +320,16 @@ router.post('/verify', requireAuth, async (req, res) => {
           return sendError(res, 400, 'Payment failed at Razorpay.', 'PAYMENT_FAILED');
         }
         if (payment.status === 'authorized') {
-          await razorpay.payments.capture(paymentId, paymentOrder.amount, paymentOrder.currency);
-          logger.info(`Payment captured payment_id=${paymentId} amount=${paymentOrder.amount} ${paymentOrder.currency}`);
+          try {
+            await razorpay.payments.capture(paymentId, paymentOrder.amount, paymentOrder.currency);
+            logger.info(`Payment captured payment_id=${paymentId} amount=${paymentOrder.amount} ${paymentOrder.currency}`);
+          } catch (captureError) {
+            // Uncaptured payments are auto-refunded, so never grant the plan here. The order stays
+            // claimable: a retry of /verify or the payment.captured webhook applies it once funds are captured.
+            logger.warn(`Payment capture failed payment_id=${paymentId} order_id=${orderId}: ${describeRazorpayError(captureError)}`);
+            return sendError(res, 502, 'Payment capture pending; please retry shortly.', 'CAPTURE_PENDING');
+          }
         }
-      } catch (rzpError) {
-        // The valid HMAC signature already proves the payment for this order; log and continue.
-        logger.warn(`Could not fetch/capture payment ${paymentId} (signature valid, continuing): ${describeRazorpayError(rzpError)}`);
       }
     }
 

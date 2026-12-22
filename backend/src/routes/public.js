@@ -13,6 +13,15 @@ const router = express.Router();
 
 const SCAN_TIMEOUT_MS = 8000;
 const MAX_REDIRECTS = 5;
+// Only the status matters; cap the body so a huge response cannot exhaust memory.
+const MAX_RESPONSE_BYTES = 1_000_000;
+
+// Over the cap, axios rejects without `response`, but the request still holds the status code.
+const oversizeStatusCode = (err) => {
+  if (!err || err.code !== 'ERR_BAD_RESPONSE' || !/maxContentLength/.test(err.message || '')) return null;
+  const status = err.request && err.request.res && err.request.res.statusCode;
+  return Number.isInteger(status) ? status : null;
+};
 
 // SSRF guards (blocked ranges, DNS-rebinding lookup, redirect hook) live in utils/urlSecurity.
 const validateUrl = (urlString) => {
@@ -64,6 +73,7 @@ router.post('/scan-url', publicScanLimiter, async (req, res) => {
       url: validatedUrl,
       timeout: SCAN_TIMEOUT_MS,
       maxRedirects: MAX_REDIRECTS,
+      maxContentLength: MAX_RESPONSE_BYTES,
       beforeRedirect: guardRedirect,
       lookup: safeLookup,
       proxy: false,
@@ -82,6 +92,14 @@ router.post('/scan-url', publicScanLimiter, async (req, res) => {
   } catch (err) {
     if (isDisallowedError(err)) return res.status(400).json({ error: DISALLOWED_MSG });
     const elapsed = Date.now() - startTime;
+    // Oversized body: the server answered, so report it by status code like a normal response.
+    const oversizeStatus = oversizeStatusCode(err);
+    if (oversizeStatus !== null) {
+      let finalIsHttps = validation.url.protocol === 'https:';
+      try { finalIsHttps = new URL(err.request.res.responseUrl || validatedUrl).protocol === 'https:'; } catch { /* keep the original scheme */ }
+      const status = oversizeStatus >= 200 && oversizeStatus < 400 ? 'UP' : 'DOWN';
+      return res.json({ success: true, url: validatedUrl, status, statusCode: oversizeStatus, responseTimeMs: elapsed, sslValid: finalIsHttps ? true : null, checkedAt: new Date().toISOString() });
+    }
     // SSL is only "invalid" when the failure is a certificate error; otherwise it could not be determined.
     const sslValid = isCertError(err) ? false : null;
     return res.json({

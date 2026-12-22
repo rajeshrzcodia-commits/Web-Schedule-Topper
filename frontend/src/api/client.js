@@ -31,7 +31,7 @@ export class ApiError extends Error {
  * Callback invoked when a 401 response is received.
  * Default implementation clears localStorage session and reloads to login.
  */
-let onUnauthorized = () => {
+const onUnauthorized = () => {
   if (typeof window === 'undefined') {return;}
   try {
     localStorage.removeItem('wst_token');
@@ -41,14 +41,6 @@ let onUnauthorized = () => {
   if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
     window.location.href = '/login';
   }
-};
-
-/**
- * Allows the app (e.g. DashboardLayout or Login) to register a custom
- * 401 handler instead of the default redirect.
- */
-export const setUnauthorizedHandler = (handler) => {
-  onUnauthorized = handler;
 };
 
 /**
@@ -70,6 +62,13 @@ const parseJson = async (response) => {
 /**
  * Normalize a non-ok response into a structured error object.
  */
+// 401 messages sent by backend requireAuth (authMiddleware.js) when the session itself is invalid.
+const SESSION_FAILURE_MESSAGES = new Set([
+  'Invalid or expired token',
+  'User not found',
+  'Missing or invalid authorization header',
+]);
+
 const normalizeError = async (response) => {
   const body = await parseJson(response);
   return {
@@ -120,10 +119,13 @@ const createClient = () => {
 
       clearTimeout(timeoutId);
 
-      // Centralized 401 handling: notify handler, then throw normalized error.
+      // Centralized 401 handling: only a dead session (bad/expired token, deleted user,
+      // missing Authorization header) triggers logout; other 401s are thrown as-is.
       if (response.status === 401) {
-        onUnauthorized();
         const err = await normalizeError(response);
+        if (SESSION_FAILURE_MESSAGES.has(err.message)) {
+          onUnauthorized();
+        }
         throw new ApiError(err.message, err.status, err.code);
       }
 
@@ -140,7 +142,21 @@ const createClient = () => {
         return null;
       }
 
-      return await response.json();
+      // A non-JSON (or malformed JSON) success body is a server/format problem, not a connectivity one.
+      const invalidFormat = () => new ApiError(
+        'The server returned an unexpected response. Please try again later.',
+        response.status,
+        'INVALID_RESPONSE'
+      );
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw invalidFormat();
+      }
+      try {
+        return await response.json();
+      } catch {
+        throw invalidFormat();
+      }
     } catch (error) {
       clearTimeout(timeoutId);
 

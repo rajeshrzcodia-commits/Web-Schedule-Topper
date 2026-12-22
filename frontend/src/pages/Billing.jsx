@@ -67,18 +67,22 @@ export default function Billing() {
   const startCheckout = useCallback(async (plan) => {
     setBusyPlan(plan.id);
     setNotice(null);
+    let paymentReceived = false;
     try {
       const order = await createPlanOrder(plan.id);
-      console.info('[WebScheduleTopper] Razorpay order created:', {
-        order_id: order.order_id,
-        amount: order.amount,
-        currency: order.currency,
-        displayAmount: order.displayAmount,
-        plan: order.plan.id,
-        testMode: order.testMode,
-      });
+      if (import.meta.env.DEV) {
+        console.info('[WebScheduleTopper] Razorpay order created:', {
+          order_id: order.order_id,
+          amount: order.amount,
+          currency: order.currency,
+          displayAmount: order.displayAmount,
+          plan: order.plan.id,
+          testMode: order.testMode,
+        });
+      }
 
       const payment = await openRazorpayCheckout(order);
+      paymentReceived = true;
       setNotice({ type: 'info', text: 'Payment received - verifying...' });
 
       const result = await verifyPlanPayment({
@@ -94,6 +98,14 @@ export default function Billing() {
     } catch (err) {
       if (err && err.cancelled) {
         setNotice({ type: 'info', text: 'Checkout closed. No payment was made.' });
+      } else if (paymentReceived && err && (err.code === 'NETWORK_ERROR' || err.code === 'TIMEOUT')) {
+        // Razorpay already took the payment; the server (or its webhook) can still apply the plan.
+        setNotice({ type: 'info', text: 'Payment received; confirming…' });
+        fetchPlanState()
+          .then((me) => {
+            if (me?.planState) {setPlanState(me.planState);}
+          })
+          .catch(() => {});
       } else {
         setNotice({ type: 'error', text: errorMessage(err, 'Payment could not be completed.') });
       }
@@ -103,12 +115,14 @@ export default function Billing() {
   }, []);
 
   const handleSelect = useCallback((plan) => {
-    console.log('[WebScheduleTopper] Plan selected:', {
-      plan: plan.name,
-      price: `$${plan.priceUsd}`,
-      sitesLimit: `${plan.siteLimit} Sites`,
-      duration: plan.validityDays ? `${plan.validityDays} days` : 'Forever Free',
-    });
+    if (import.meta.env.DEV) {
+      console.log('[WebScheduleTopper] Plan selected:', {
+        plan: plan.name,
+        price: `$${plan.priceUsd}`,
+        sitesLimit: `${plan.siteLimit} Sites`,
+        duration: plan.validityDays ? `${plan.validityDays} days` : 'Forever Free',
+      });
+    }
     if (plan.priceUsd > 0) {
       startCheckout(plan);
     } else {

@@ -9,6 +9,26 @@ const { partitionRecipientsForUser } = require('./alertEmailVerification');
 
 const logger = createLogger('email');
 
+// Mask an address (or comma-separated list) for logs: "rajesh@x.com" -> "r***@x.com".
+const maskEmail = (value) => {
+  if (!value) return 'NOT_SET';
+  return String(value)
+    .split(',')
+    .map((part) => {
+      const trimmed = part.trim();
+      const at = trimmed.lastIndexOf('@');
+      if (at <= 0) return '***';
+      return `${trimmed[0]}***${trimmed.slice(at)}`;
+    })
+    .join(', ');
+};
+
+// Verbose SMTP diagnostics: never emitted in production; shown only at LOG_LEVEL=debug.
+const emailDebug = (message) => {
+  if (process.env.NODE_ENV === 'production') return;
+  logger.debug(message);
+};
+
 const notificationReceiptKey = (channel, destination) => {
   const normalizedDestination = String(destination).trim();
   return createHash('sha256')
@@ -50,8 +70,8 @@ const recordEmailEvent = async ({ target, eventType, alertType = '', status, rec
 
 // Safe debug helper: never prints passwords, secrets, or full SMTP credentials.
 const debugSmtp = (label, smtpConfig) => {
-  console.log(
-    `[email-debug] ${label} | host=${smtpConfig.host} | port=${smtpConfig.port} | secure=${smtpConfig.secure} | user=${smtpConfig.user ? 'SET' : 'NOT_SET'} | pass=${smtpConfig.pass ? 'SET' : 'NOT_SET'} | from=${smtpConfig.from || 'NOT_SET'} | to=${smtpConfig.to || 'NOT_SET'}`
+  emailDebug(
+    `[email-debug] ${label} | host=${smtpConfig.host} | port=${smtpConfig.port} | secure=${smtpConfig.secure} | user=${smtpConfig.user ? 'SET' : 'NOT_SET'} | pass=${smtpConfig.pass ? 'SET' : 'NOT_SET'} | from=${maskEmail(smtpConfig.from)} | to=${maskEmail(smtpConfig.to)}`
   );
 };
 
@@ -111,7 +131,7 @@ const createTransporter = (smtpConfig) => {
     to: smtpConfig.to,
   });
 
-  console.log(`[email-debug] Transporter created and cached (config hash set).`);
+  emailDebug(`[email-debug] Transporter created and cached (config hash set).`);
   return transporter;
 };
 
@@ -126,18 +146,18 @@ const getTransporter = (smtpConfig) => {
   });
 
   if (!transporter) {
-    console.log(`[email-debug] getTransporter: no cached transporter, creating new one.`);
+    emailDebug(`[email-debug] getTransporter: no cached transporter, creating new one.`);
     return createTransporter(smtpConfig);
   }
 
   if (currentHash !== transporterConfigHash) {
-    console.log(
+    emailDebug(
       `[email-debug] getTransporter: SMTP config changed since last creation; recreating transporter.`
     );
     return createTransporter(smtpConfig);
   }
 
-  console.log(`[email-debug] getTransporter: reusing cached transporter.`);
+  emailDebug(`[email-debug] getTransporter: reusing cached transporter.`);
   return transporter;
 };
 
@@ -145,16 +165,16 @@ const UNVERIFIED_RECIPIENT_ERROR = 'Alert email address is not verified. Verify 
 
 const sendAlert = async (smtpConfig, alert) => {
   const { type, target } = alert;
-  console.log(
+  emailDebug(
     `[email-debug] sendAlert START | type=${type} | target=${target.name || target.url} | url=${target.url}`
   );
 
   let recipients = parseRecipients(smtpConfig.to);
-  console.log(
-    `[email-debug] sendAlert | recipients parsed=${recipients.length} | from=${smtpConfig.from || 'NOT_SET'} | to=${smtpConfig.to || 'NOT_SET'}`
+  emailDebug(
+    `[email-debug] sendAlert | recipients parsed=${recipients.length} | from=${maskEmail(smtpConfig.from)} | to=${maskEmail(smtpConfig.to)}`
   );
   if (recipients.length === 0) {
-    console.log(
+    emailDebug(
       `[email-debug] sendAlert SKIPPED | no alertEmail configured for target ${target.name || target.url}. Down alert email not sent.`
     );
     logger.info(
@@ -183,7 +203,7 @@ const sendAlert = async (smtpConfig, alert) => {
     return false;
   }
   if (!smtpConfig.from) {
-    console.error(
+    emailDebug(
       '[email-debug] sendAlert FAILED | no alert sender configured. Set ALERT_FROM.'
     );
     const error = new Error('No alert sender configured. Set ALERT_FROM.');
@@ -208,7 +228,7 @@ const sendAlert = async (smtpConfig, alert) => {
     subjectMap[type] || `[ALERT] ${target.name || target.url}`
   ).replace(/[\r]+/g, ' ');
 
-  console.log(
+  emailDebug(
     `[email-debug] sendAlert | subject="${subject}" | status=${result.status} | statusCode=${result.statusCode} | consecutiveFailures=${consecutiveFailures} | error=${result.error || 'None'}`
   );
 
@@ -256,7 +276,7 @@ const sendAlert = async (smtpConfig, alert) => {
   `;
 
   try {
-    console.log(
+    emailDebug(
       `[email-debug] sendAlert SEND | type=${type} | recipients=${recipients.length}`
     );
     await tx.sendMail({
@@ -266,7 +286,7 @@ const sendAlert = async (smtpConfig, alert) => {
       html,
     });
     await recordEmailEvent({ target, eventType: 'alert', alertType: type, status: 'sent', recipientCount: recipients.length, scanResultId: alert.scanResultId });
-    console.log(
+    emailDebug(
       `[email-debug] sendAlert SUCCESS | type=${type} | sent to ${recipients.length} recipient(s)`
     );
     logger.info(`Alert "${type}" sent to ${recipients.length} recipient(s).`);
@@ -274,7 +294,7 @@ const sendAlert = async (smtpConfig, alert) => {
   } catch (sendError) {
     await recordEmailEvent({ target, eventType: 'alert', alertType: type, status: 'failed', recipientCount: recipients.length, error: sendError.message, scanResultId: alert.scanResultId });
     sendError.emailEventRecorded = true;
-    console.error(
+    emailDebug(
       `[email-debug] sendAlert FAILED | type=${type} | target=${target.name || target.url} | error=${sendError.message}`
     );
     logger.error(`Failed to send alert "${type}" for ${target.name || target.url}: ${sendError.message}`);
@@ -283,26 +303,46 @@ const sendAlert = async (smtpConfig, alert) => {
 };
 
 const sendConfirmation = async (smtpConfig, toEmail, target) => {
-  console.log(
-    `[email-debug] sendConfirmation START | to=${toEmail} | target=${target.name || target.url} | url=${target.url}`
+  emailDebug(
+    `[email-debug] sendConfirmation START | to=${maskEmail(toEmail)} | target=${target.name || target.url} | url=${target.url}`
   );
 
-  const recipients = parseRecipients(toEmail);
-  console.log(
-    `[email-debug] sendConfirmation | recipients parsed=${recipients.length} | from=${smtpConfig.from || 'NOT_SET'}`
+  let recipients = parseRecipients(toEmail);
+  emailDebug(
+    `[email-debug] sendConfirmation | recipients parsed=${recipients.length} | from=${maskEmail(smtpConfig.from)}`
   );
   if (recipients.length === 0) {
-    console.log(
+    emailDebug(
       `[email-debug] sendConfirmation SKIPPED | no alertEmail configured for target ${target.name || target.url}. Confirmation email not sent.`
     );
     logger.info(
       `Confirmation email skipped for ${target.name || target.url}: no alertEmail configured.`
     );
     await recordEmailEvent({ target, eventType: 'confirmation', alertType: 'confirmation', status: 'skipped', recipientCount: recipients.length });
-    return;
+    return false;
+  }
+
+  // H4: same rule as sendAlert — only verified addresses may receive mail, so a user cannot
+  // make our SMTP account email arbitrary addresses by adding sites.
+  let unverifiedRecipients = [];
+  try {
+    const { allowed, blocked } = await partitionRecipientsForUser(target.userId, recipients);
+    recipients = allowed;
+    unverifiedRecipients = blocked;
+  } catch (verifyError) {
+    logger.warn(`Could not check confirmation recipient verification for ${target.name || target.url}: ${verifyError.message}`);
+    unverifiedRecipients = recipients;
+    recipients = [];
+  }
+  if (unverifiedRecipients.length > 0) {
+    logger.info(`Confirmation email skipped for ${unverifiedRecipients.length} unverified recipient(s) of ${target.name || target.url}.`);
+  }
+  if (recipients.length === 0) {
+    await recordEmailEvent({ target, eventType: 'confirmation', alertType: 'confirmation', status: 'skipped', recipientCount: 0, error: UNVERIFIED_RECIPIENT_ERROR });
+    return false;
   }
   if (!smtpConfig.from) {
-    console.error(
+    emailDebug(
       '[email-debug] sendConfirmation FAILED | no alert sender configured. Set ALERT_FROM.'
     );
     const error = new Error('No alert sender configured. Set ALERT_FROM.');
@@ -315,7 +355,7 @@ const sendConfirmation = async (smtpConfig, toEmail, target) => {
 
   const subject = `[Confirmation] Uptime monitoring added: ${target.name || target.url}`;
 
-  console.log(
+  emailDebug(
     `[email-debug] sendConfirmation | subject="${subject}" | frequency=${target.frequency || 'Daily'} | scheduleTime=${target.scheduleTime || '00:00'}`
   );
 
@@ -336,7 +376,7 @@ const sendConfirmation = async (smtpConfig, toEmail, target) => {
   `;
 
   try {
-    console.log(
+    emailDebug(
       `[email-debug] sendConfirmation SEND | recipients=${recipients.length}`
     );
     await tx.sendMail({
@@ -346,13 +386,14 @@ const sendConfirmation = async (smtpConfig, toEmail, target) => {
       html,
     });
     await recordEmailEvent({ target, eventType: 'confirmation', alertType: 'confirmation', status: 'sent', recipientCount: recipients.length });
-    console.log(
+    emailDebug(
       `[email-debug] sendConfirmation SUCCESS | sent to ${recipients.length} recipient(s) for ${target.name || target.url}`
     );
     logger.info(`Confirmation email sent to ${recipients.length} recipient(s) for ${target.name || target.url}.`);
+    return true;
   } catch (sendError) {
     await recordEmailEvent({ target, eventType: 'confirmation', alertType: 'confirmation', status: 'failed', recipientCount: recipients.length, error: sendError.message });
-    console.error(
+    emailDebug(
       `[email-debug] sendConfirmation FAILED | target=${target.name || target.url} | error=${sendError.message}`
     );
     logger.error(`Confirmation email failed for ${target.name || target.url}: ${sendError.message}`);
@@ -374,14 +415,14 @@ const hashOtp = (code) => {
 };
 
 const sendOtpEmail = async (smtpConfig, toEmail, otpCode) => {
-  console.log(
-    `[email-debug] sendOtpEmail START | to=${toEmail}`
+  emailDebug(
+    `[email-debug] sendOtpEmail START | to=${maskEmail(toEmail)}`
   );
 
   const recipients = parseRecipients(toEmail);
   if (recipients.length === 0) {
     const error = new Error('No valid recipient email for OTP.');
-    logger.info(`OTP email skipped: no valid recipient ${toEmail}.`);
+    logger.info(`OTP email skipped: no valid recipient ${maskEmail(toEmail)}.`);
     throw error;
   }
   if (!smtpConfig.from) {
@@ -411,7 +452,7 @@ const sendOtpEmail = async (smtpConfig, toEmail, otpCode) => {
     logger.info(`OTP email sent to ${recipients.length} recipient(s).`);
     return true;
   } catch (sendError) {
-    logger.error(`Failed to send OTP email to ${toEmail}: ${sendError.message}`);
+    logger.error(`Failed to send OTP email to ${maskEmail(toEmail)}: ${sendError.message}`);
     throw sendError;
   }
 };
@@ -518,6 +559,7 @@ module.exports = {
   sendAlert,
   sendConfirmation,
   escapeHtml,
+  maskEmail,
   parseRecipients,
   recordEmailEvent,
   sendConfiguredNotification,

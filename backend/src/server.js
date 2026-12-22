@@ -7,7 +7,7 @@ const { hasPrivateKey, getPrivateKeyPem } = require('./config/keys');
 
 const logger = createLogger('server');
 
-const PORT = config.port;
+const PORT = Number(config.port) || 5000;
 const SHUTDOWN_TIMEOUT_MS = 10000;
 
 let server = null;

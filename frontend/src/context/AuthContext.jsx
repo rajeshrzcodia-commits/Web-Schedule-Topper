@@ -48,8 +48,18 @@ export function AuthContextProvider({ children }) {
         if (!data?.user) {throw new Error('Session validation returned no user');}
         setUser(data.user);
         try { localStorage.setItem(USER_KEY, JSON.stringify(data.user)); } catch {}
-      } catch {
-        clearSession();
+      } catch (err) {
+        if (err?.status === 401) {
+          // The server rejected the token: the session is genuinely invalid.
+          clearSession();
+        } else if (active) {
+          // Network error, timeout or 5xx: keep the stored session and use the cached user;
+          // any later 401 from a real request still clears it via the API client.
+          try {
+            const cachedUser = JSON.parse(localStorage.getItem(USER_KEY) || 'null');
+            if (cachedUser && typeof cachedUser === 'object') {setUser(cachedUser);}
+          } catch {}
+        }
       } finally {
         if (active) {setLoading(false);}
       }
@@ -94,8 +104,15 @@ export function AuthContextProvider({ children }) {
 
   const updateProfile = useCallback(async (updates) => {
     const data = await updateUserProfile(updates);
+    // A password change rotates the session; adopt the fresh token so this tab stays signed in.
+    if (data.token) {
+      setToken(data.token);
+    }
     setUser(data.user);
     try {
+      if (data.token) {
+        localStorage.setItem(TOKEN_KEY, data.token);
+      }
       localStorage.setItem(USER_KEY, JSON.stringify(data.user));
     } catch {}
     return data;

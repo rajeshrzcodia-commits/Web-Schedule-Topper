@@ -13,6 +13,7 @@ export const REQUEST_TIMEOUT = parseInt(
   10
 );
 
+// VITE_* vars are public once bundled; the per-user JWT (not this key) is the real security boundary.
 export const API_KEY = import.meta.env.VITE_API_KEY || '';
 
-export const isProduction = import.meta.env.PROD === 'true';
+export const isProduction = import.meta.env.PROD === true;

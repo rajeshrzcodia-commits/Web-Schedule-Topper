@@ -152,10 +152,12 @@ const LandingPage = () => {
   // Plans are purchased from the authenticated Plans & Billing page. Visitors sign in
   // (or register) first and are sent there with the chosen plan, which resumes checkout.
   const logPlanSelection = (plan, price, sitesLimit, duration) => {
-    console.log(
-      '[WebScheduleTopper] Plan selected:',
-      { plan, price, sitesLimit, duration }
-    );
+    if (import.meta.env.DEV) {
+      console.log(
+        '[WebScheduleTopper] Plan selected:',
+        { plan, price, sitesLimit, duration }
+      );
+    }
     const next = encodeURIComponent(`/dashboard/billing?plan=${plan.toLowerCase()}`);
     const mode = plan === 'Free' ? '&mode=register' : '';
     navigate(`/login?next=${next}${mode}`);

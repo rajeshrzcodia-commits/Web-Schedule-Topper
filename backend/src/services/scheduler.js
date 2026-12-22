@@ -9,23 +9,18 @@ const { fetchTargetsFromCsv } = require('./csvService');
 const { checkTargets } = require('./uptimeService');
 const { sendAlert, recordEmailEvent, sendConfiguredNotification, notificationReceiptKey } = require('./emailService');
 const { getEffectivePlan } = require('../config/plans');
+const {
+  FREQUENCY_MINUTES,
+  DEFAULT_FREQUENCY_MINUTES,
+  parseScheduleTime,
+  computeNextRunAt,
+} = require('../utils/schedule');
 
 const logger = createLogger('scheduler');
 const isValidEmail = (value) => typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
 
 let isRunning = false;
 const pendingTargetScans = new Set();
-
-const FREQUENCY_MINUTES = {
-  'Every 15 Mins': 15,
-  'Every 30 Mins': 30,
-  'Every Hour': 60,
-  'Every 6 Hours': 360,
-  'Every 12 Hours': 720,
-  Daily: 1440,
-};
-
-const DEFAULT_FREQUENCY_MINUTES = 1440;
 
 // Sites are checked in small batches so a cycle stays within serverless time/memory
 // limits and does not flood upstream servers. SCAN_CONCURRENCY is clamped to 1-10.
@@ -81,61 +76,9 @@ const applyPlanSiteLimits = async (activeTargets, owners, { targetId = null, now
   return { allowed, skipped: activeTargets.length - allowed.length };
 };
 
-const parseScheduleTime = (scheduleTime = '00:00') => {
-  const time = String(scheduleTime).trim();
-
-  const match24 = time.match(/^(\d{1,2}):(\d{2})$/);
-  if (match24) {
-    return {
-      hour: Math.min(23, Math.max(0, parseInt(match24[1], 10))),
-      minute: Math.min(59, Math.max(0, parseInt(match24[2], 10))),
-    };
-  }
-
-  const match12 = time.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
-  if (match12) {
-    let hour = parseInt(match12[1], 10);
-    const minute = Math.min(59, Math.max(0, parseInt(match12[2], 10)));
-    const isPM = match12[3].toUpperCase() === 'PM';
-    if (isPM && hour !== 12) hour += 12;
-    if (!isPM && hour === 12) hour = 0;
-    return { hour: Math.min(23, Math.max(0, hour)), minute };
-  }
-
-  return { hour: 0, minute: 0 };
-};
-
-const computeNextDue = (target, from = new Date()) => {
-  const frequency = target.frequency || '';
-  const scheduleTime = target.scheduleTime || '00:00';
-  const intervalMinutes = FREQUENCY_MINUTES[frequency] !== undefined
-    ? FREQUENCY_MINUTES[frequency]
-    : DEFAULT_FREQUENCY_MINUTES;
-  const { hour, minute } = parseScheduleTime(scheduleTime);
-
-  const base = new Date(from);
-  base.setHours(hour, minute, 0, 0);
-
-  const daysInterval = Math.floor(intervalMinutes / 1440);
-
-  if (daysInterval >= 1) {
-    if (base <= from) {
-      base.setDate(base.getDate() + daysInterval);
-    }
-    return base;
-  }
-
-  const baseTime = base.getTime();
-  const intervalMs = intervalMinutes * 60 * 1000;
-  let nextDue = new Date(Math.ceil((from.getTime() - baseTime) / intervalMs) * intervalMs + baseTime);
-  if (nextDue < base) {
-    nextDue = new Date(baseTime);
-  }
-  if (nextDue <= from) {
-    nextDue = new Date(nextDue.getTime() + intervalMs);
-  }
-  return nextDue;
-};
+const computeNextDue = (target, from = new Date()) => (
+  computeNextRunAt(target.scheduleTime || '00:00', target.frequency || '', target.timezone, from)
+);
 
 const isTargetDue = (target, now) => {
   if (!target.nextRunAt) return true;
@@ -347,6 +290,7 @@ const runScanCycle = async (config, options = {}) => {
         alertEmail: t.alertEmail || '',
         scheduleTime: t.scheduleTime || '00:00',
         frequency: t.frequency || '',
+        timezone: t.timezone || '',
         _id: t._id.toString(),
         userId: t.userId || null,
         ownerEmail: ownerEmails.get(String(t.userId || '')) || '',
@@ -638,13 +582,26 @@ const runScanCycle = async (config, options = {}) => {
   }
 };
 
+// Single pending scheduler timer, tracked so stopScheduler can cancel it cleanly.
+let schedulerTimer = null;
+let schedulerStopped = false;
+const scheduleSchedulerTimer = (fn, delayMs) => {
+  if (schedulerStopped) return;
+  if (schedulerTimer) clearTimeout(schedulerTimer);
+  schedulerTimer = setTimeout(() => {
+    schedulerTimer = null;
+    fn();
+  }, delayMs);
+};
+
 const startScheduler = (config) => {
+  schedulerStopped = false;
   logger.info('Starting per-schedule scheduler (no global cron)...');
 
   const scheduleNextRun = async () => {
     if (!isDbConnected()) {
       logger.warn('Database not connected; retrying scheduler in 60s');
-      setTimeout(scheduleNextRun, 60000);
+      scheduleSchedulerTimer(scheduleNextRun, 60000);
       return;
     }
 
@@ -655,7 +612,7 @@ const startScheduler = (config) => {
 
       if (targets.length === 0) {
         logger.info('No active targets with nextRunAt; checking again in 60s');
-        setTimeout(scheduleNextRun, 60000);
+        scheduleSchedulerTimer(scheduleNextRun, 60000);
         return;
       }
 
@@ -684,21 +641,26 @@ const startScheduler = (config) => {
         nextCheckDelay = Math.min(nextCheckDelay, 3600000);
       }
 
-      setTimeout(scheduleNextRun, nextCheckDelay);
+      scheduleSchedulerTimer(scheduleNextRun, nextCheckDelay);
     } catch (error) {
       logger.error(`Scheduler error: ${error.message}`);
-      setTimeout(scheduleNextRun, 60000);
+      scheduleSchedulerTimer(scheduleNextRun, 60000);
     }
   };
 
   runScanCycle(config);
-  setTimeout(scheduleNextRun, 5000);
+  scheduleSchedulerTimer(scheduleNextRun, 5000);
 
   return { cancel: () => {} };
 };
 
 const stopScheduler = () => {
-  logger.info('Scheduler stopped (no global job to cancel).');
+  schedulerStopped = true;
+  if (schedulerTimer) {
+    clearTimeout(schedulerTimer);
+    schedulerTimer = null;
+  }
+  logger.info('Scheduler stopped (pending timer cancelled).');
 };
 
 const triggerManualScan = (config) => {

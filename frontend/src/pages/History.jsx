@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { RotateCw, Copy, Printer, X, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useLocation } from 'react-router-dom';
 import { fetchHistory } from '../api/endpoints';
@@ -152,12 +152,6 @@ export default function History() {
     return () => clearTimeout(timeout);
   }, [localSearchQuery]);
 
-  useEffect(() => {
-    let active = true;
-    loadHistory(() => active);
-    return () => { active = false; };
-  }, [location.pathname, currentPage, debouncedSearchQuery, activeTab, timeRange, customStart, customEnd]);
-
   // Page-transition safety: reset the isolated History search when navigating
   // so no stale filter state carries across routes. (History never reads the
   // top global search bar state, so the two searches are fully isolated.)
@@ -182,7 +176,7 @@ export default function History() {
     setCurrentPage(1);
   }, [timeRange, customStart, customEnd]);
 
-  const loadHistory = async (isActive = () => true) => {
+  const loadHistory = useCallback(async (isActive = () => true) => {
     const requestId = ++historyRequestId.current;
     if (timeRange === 'custom' && (!customStart || !customEnd || !Number.isFinite(new Date(customStart).getTime()) || !Number.isFinite(new Date(customEnd).getTime()) || new Date(customStart) > new Date(customEnd))) {
       setHistory([]);
@@ -242,7 +236,13 @@ export default function History() {
     } finally {
       if (isActive() && requestId === historyRequestId.current) {setIsLoading(false);}
     }
-  };
+  }, [currentPage, debouncedSearchQuery, activeTab, timeRange, customStart, customEnd]);
+
+  useEffect(() => {
+    let active = true;
+    loadHistory(() => active);
+    return () => { active = false; };
+  }, [location.pathname, loadHistory]);
 
   const handleRefresh = async () => {
     await loadHistory();

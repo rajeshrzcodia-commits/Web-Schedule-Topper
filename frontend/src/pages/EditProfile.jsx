@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useOutletContext, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { User, Mail, Lock, Key, Save, ArrowLeft } from 'lucide-react';
@@ -15,6 +15,14 @@ export default function EditProfile() {
   const [newPassword, setNewPassword] = useState('');
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState('');
+  const savedTimeoutRef = useRef(null);
+
+  useEffect(() => () => {
+    if (savedTimeoutRef.current) {
+      clearTimeout(savedTimeoutRef.current);
+      savedTimeoutRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     if (user) {
@@ -36,8 +44,17 @@ export default function EditProfile() {
         setSaveError('Current password is required to change password.');
         return;
       }
-      if (newPassword.length < 6) {
-        setSaveError('New password must be at least 6 characters.');
+      // Mirrors backend User.validatePassword (8+ chars, an uppercase letter, a number).
+      if (newPassword.length < 8) {
+        setSaveError('New password must be at least 8 characters long.');
+        return;
+      }
+      if (!/[A-Z]/.test(newPassword)) {
+        setSaveError('New password must contain at least one uppercase letter (A-Z).');
+        return;
+      }
+      if (!/[0-9]/.test(newPassword)) {
+        setSaveError('New password must contain at least one number.');
         return;
       }
       updates.currentPassword = currentPassword;
@@ -48,7 +65,11 @@ export default function EditProfile() {
       const data = await updateProfile(updates);
       setFullName(data.user.name || '');
       setSaved(true);
-      setTimeout(() => setSaved(false), 2200);
+      if (savedTimeoutRef.current) {clearTimeout(savedTimeoutRef.current);}
+      savedTimeoutRef.current = setTimeout(() => {
+        savedTimeoutRef.current = null;
+        setSaved(false);
+      }, 2200);
     } catch (err) {
       setSaveError(err.message || 'Failed to save changes.');
     }

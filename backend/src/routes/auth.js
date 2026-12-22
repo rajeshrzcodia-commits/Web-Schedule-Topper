@@ -13,6 +13,7 @@ const {
   googleAuthLimiter,
   forgotPasswordLimiter,
   resetPasswordLimiter,
+  profileUpdateLimiter,
 } = require('../middleware/rateLimit');
 const { sendPasswordResetEmail } = require('../services/emailService');
 const { createLogger } = require('../config/logger');
@@ -20,9 +21,13 @@ const { createLogger } = require('../config/logger');
 const logger = createLogger('auth');
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const PASSWORD_MIN_LENGTH = 8;
 const RESET_TOKEN_TTL_MINUTES = 30;
 const FORGOT_PASSWORD_MESSAGE = 'If an account exists for that email, a password reset link has been sent.';
+
+// Never expose raw internal error text in production 500 responses.
+const internalErrorMessage = (error, fallback) => (
+  config.nodeEnv === 'production' ? fallback : (error.message || fallback)
+);
 
 const hashResetToken = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
 
@@ -131,7 +136,7 @@ router.post('/register', registerLimiter, async (req, res) => {
       const field = error.keyValue && error.keyValue.email ? 'email' : 'username';
       return res.status(409).json({ error: `${field.charAt(0).toUpperCase() + field.slice(1)} already registered` });
     }
-    return res.status(500).json({ error: error.message || 'Registration failed' });
+    return res.status(500).json({ error: internalErrorMessage(error, 'Registration failed') });
   }
 });
 
@@ -150,11 +155,6 @@ router.post('/login', loginLimiter, async (req, res) => {
     const normalized = trimmed.toLowerCase();
     let user = await User.findOne({ email: normalized }).lean();
     if (!user) user = await User.findOne({ username: normalized }).lean();
-    if (!user) {
-      const escapedName = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const matchingNames = await User.find({ name: new RegExp(`^${escapedName}$`, 'i') }).limit(2).lean();
-      if (matchingNames.length === 1) [user] = matchingNames;
-    }
 
     if (!user) {
       return res.status(401).json({ error: 'Invalid credentials' });
@@ -186,7 +186,7 @@ router.post('/login', loginLimiter, async (req, res) => {
     });
   } catch (error) {
     logger.error(`Login error: ${error.message}`);
-    return res.status(500).json({ error: error.message || 'Login failed' });
+    return res.status(500).json({ error: internalErrorMessage(error, 'Login failed') });
   }
 });
 
@@ -288,7 +288,7 @@ router.post('/google', googleAuthLimiter, async (req, res) => {
     });
   } catch (error) {
     logger.error(`Google auth error: ${error.message}`);
-    return res.status(500).json({ error: error.message || 'Google authentication failed' });
+    return res.status(500).json({ error: internalErrorMessage(error, 'Google authentication failed') });
   }
 });
 
@@ -312,11 +312,11 @@ router.post('/forgot-password', forgotPasswordLimiter, async (req, res) => {
         }
       );
       const resetUrl = `${getFrontendBaseUrl()}/reset-password?token=${token}`;
-      try {
-        await sendPasswordResetEmail({ ...config.smtp, to: user.email }, user.email, resetUrl, RESET_TOKEN_TTL_MINUTES);
-      } catch (mailError) {
-        logger.error(`Password reset email failed for user ${user._id}: ${mailError.message}`);
-      }
+      // Fire-and-forget so the response does not wait on (or reveal) SMTP timing.
+      sendPasswordResetEmail({ ...config.smtp, to: user.email }, user.email, resetUrl, RESET_TOKEN_TTL_MINUTES)
+        .catch((mailError) => {
+          logger.error(`Password reset email failed for user ${user._id}: ${mailError.message}`);
+        });
     }
   } catch (error) {
     logger.error(`Forgot password error: ${error.message}`);
@@ -366,7 +366,7 @@ router.get('/me', requireAuth, (req, res) => {
 });
 
 // PUT /api/auth/profile (protected)
-router.put('/profile', requireAuth, async (req, res) => {
+router.put('/profile', requireAuth, profileUpdateLimiter, async (req, res) => {
   try {
     const { name, currentPassword, newPassword } = req.body;
     const updates = {};
@@ -382,8 +382,9 @@ router.put('/profile', requireAuth, async (req, res) => {
       if (!currentPassword || typeof currentPassword !== 'string') {
         return res.status(400).json({ error: 'Current password is required to change password' });
       }
-      if (typeof newPassword !== 'string' || newPassword.length < PASSWORD_MIN_LENGTH) {
-        return res.status(400).json({ error: `New password must be at least ${PASSWORD_MIN_LENGTH} characters` });
+      const passwordCheck = User.validatePassword(newPassword);
+      if (!passwordCheck.valid) {
+        return res.status(400).json({ error: passwordCheck.message });
       }
 
       const user = await User.findById(req.user.id).lean();
@@ -392,12 +393,16 @@ router.put('/profile', requireAuth, async (req, res) => {
       }
       const valid = User.verifyPassword(currentPassword, user.passwordHash);
       if (!valid) {
-        return res.status(401).json({ error: 'Current password is incorrect' });
+        // 400, not 401: a wrong current password is a form error, not an expired session.
+        return res.status(400).json({ error: 'Current password is incorrect', code: 'CURRENT_PASSWORD_INCORRECT' });
       }
       updates.passwordHash = User.hashPassword(newPassword);
     }
 
-    const updated = await User.findByIdAndUpdate(req.user.id, updates, {
+    const passwordChanged = Boolean(updates.passwordHash);
+    // Bumping tokenVersion on a password change invalidates every other session token.
+    const updateOps = passwordChanged ? { $set: updates, $inc: { tokenVersion: 1 } } : updates;
+    const updated = await User.findByIdAndUpdate(req.user.id, updateOps, {
       new: true,
       lean: true,
     });
@@ -407,6 +412,7 @@ router.put('/profile', requireAuth, async (req, res) => {
     }
 
     return res.status(200).json({
+      ...(passwordChanged ? { token: generateToken(updated._id.toString(), updated.tokenVersion || 0) } : {}),
       user: {
         id: updated._id.toString(),
         name: updated.name,
@@ -417,7 +423,7 @@ router.put('/profile', requireAuth, async (req, res) => {
     });
   } catch (error) {
     logger.error(`Profile update error: ${error.message}`);
-    return res.status(500).json({ error: error.message || 'Profile update failed' });
+    return res.status(500).json({ error: internalErrorMessage(error, 'Profile update failed') });
   }
 });
 

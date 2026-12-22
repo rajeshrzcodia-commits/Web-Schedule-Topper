@@ -22,6 +22,9 @@ const apiKeyAuth = (req, res, next) => {
   // Origin validation is handled by the cors middleware before this runs.
   if (req.method === 'OPTIONS') return next();
 
+  // Health probes must succeed without credentials so external uptime monitors work.
+  if (PUBLIC_PATHS.has(req.path)) return next();
+
   // Cron requests authenticate in the route with Authorization: Bearer <CRON_SECRET>.
   // Vercel Cron uses GET; external schedulers may use POST. POST /api/scan uses the same guard.
   if ((req.method === 'GET' || req.method === 'POST') && req.path === '/api/cron') return next();
@@ -35,7 +38,8 @@ const apiKeyAuth = (req, res, next) => {
   if (!config.apiKey) return next();
   if (req.path.startsWith('/api/public')) return next();
 
-  const provided = req.get('x-api-key') || req.query.api_key;
+  // Header only: query-string keys would leak into access logs and browser history.
+  const provided = req.get('x-api-key');
   if (provided && safeCompare(provided, config.apiKey)) return next();
 
   logger.warn(`Rejected unauthorized request to ${req.method} ${req.originalUrl}`);

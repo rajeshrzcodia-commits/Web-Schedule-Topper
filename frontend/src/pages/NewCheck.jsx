@@ -37,7 +37,6 @@ export default function NewCheck() {
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState(null);
   const [scanStatus, setScanStatus] = useState('idle');
-  const [confirmationEmail, setConfirmationEmail] = useState(null);
   const [isTesting, setIsTesting] = useState(false);
   const [testError, setTestError] = useState(null);
   const [lastTestResult, setLastTestResult] = useState(null);
@@ -73,7 +72,6 @@ export default function NewCheck() {
     e.preventDefault();
     setIsSaving(true);
     setSaveError(null);
-    setConfirmationEmail(null);
 
     const urlError = validateSiteUrl(siteUrl);
     if (urlError) {
@@ -102,9 +100,7 @@ export default function NewCheck() {
         active: true,
       };
 
-      const created = await createTarget(payload);
-      const confirmation = created && typeof created === 'object' ? created.confirmationEmail : null;
-      setConfirmationEmail(confirmation || null);
+      await createTarget(payload);
       setSaveError(null);
       setLastTestResult(null);
       // The backend starts the initial scan asynchronously. Live Monitor owns
@@ -295,28 +291,6 @@ export default function NewCheck() {
             Initial scan did not complete in time. Results may still appear in Live Monitor.
           </p>
         )}
-        {confirmationEmail && (
-          <p
-            role="status"
-            aria-live="polite"
-            style={{
-              marginTop: '8px',
-              color: confirmationEmail.status === 'sent'
-                ? '#16A34A'
-                : confirmationEmail.status === 'skipped'
-                  ? '#6B7280'
-                  : '#DC2626',
-              fontSize: '12px',
-            }}
-          >
-            {confirmationEmail.status === 'sent'
-              ? `Confirmation email sent to ${confirmationEmail.to}.`
-              : confirmationEmail.status === 'skipped'
-                ? `Confirmation email skipped: ${confirmationEmail.error}`
-                : `Confirmation email failed for ${confirmationEmail.to}: ${confirmationEmail.error}`}
-          </p>
-        )}
-
         {testError && (
           <p className="error-message" style={{ marginTop: '8px', color: '#DC2626', fontSize: '12px' }}>
             {testError}

@@ -56,6 +56,22 @@ const billingOrderLimiter = createLimiter({
   message: 'Too many payment requests. Please wait a minute and try again.',
 });
 
+// Site creation sends a confirmation email, so cap create/delete churn per user.
+const targetCreateLimiter = createLimiter({
+  windowMs: FIFTEEN_MINUTES,
+  limit: 20,
+  keyGenerator: userOrIpKey,
+  message: 'Too many sites added. Please try again in 15 minutes.',
+});
+
+// Profile updates can check the current password; cap guessing per user.
+const profileUpdateLimiter = createLimiter({
+  windowMs: FIFTEEN_MINUTES,
+  limit: 10,
+  keyGenerator: userOrIpKey,
+  message: 'Too many profile update attempts. Please try again in 15 minutes.',
+});
+
 const googleAuthLimiter = createLimiter({
   windowMs: FIFTEEN_MINUTES,
   limit: 10,
@@ -91,4 +107,6 @@ module.exports = {
   alertTestLimiter,
   billingOrderLimiter,
   publicScanLimiter,
+  targetCreateLimiter,
+  profileUpdateLimiter,
 };

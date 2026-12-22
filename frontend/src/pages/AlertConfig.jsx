@@ -14,6 +14,16 @@ import './AlertConfig.css';
 
 const DEFAULT_EMAIL = 'default_user@example.com';
 
+// The backend sends OTP lockout times as ISO strings; show them in the user's local time.
+const localizeOtpMessage = (message) => (
+  typeof message === 'string'
+    ? message.replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, (iso) => {
+      const date = new Date(iso);
+      return Number.isNaN(date.getTime()) ? iso : date.toLocaleTimeString();
+    })
+    : message
+);
+
 function OTPBoxes({ value, onChange, disabled, error, autoFocus }) {
   const inputsRef = useRef([]);
   const length = 6;
@@ -136,14 +146,35 @@ export default function AlertConfig() {
   const [testResult, setTestResult] = useState(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
+  // True until the saved config has been fetched, so Save/Test can't act on placeholder defaults.
+  const [isLoading, setIsLoading] = useState(true);
+  // Persists across renders so the OTP resend countdown can always be cleared.
+  const resendIntervalRef = useRef(null);
+  const toastTimeoutRef = useRef(null);
+
+  useEffect(() => () => {
+    if (resendIntervalRef.current) {
+      clearInterval(resendIntervalRef.current);
+      resendIntervalRef.current = null;
+    }
+    if (toastTimeoutRef.current) {
+      clearTimeout(toastTimeoutRef.current);
+      toastTimeoutRef.current = null;
+    }
+  }, []);
 
   const showToast = useCallback((type, message) => {
     setToast({ type, message });
-    setTimeout(() => setToast(null), 3000);
+    if (toastTimeoutRef.current) {clearTimeout(toastTimeoutRef.current);}
+    toastTimeoutRef.current = setTimeout(() => {
+      toastTimeoutRef.current = null;
+      setToast(null);
+    }, 3000);
   }, []);
 
   useEffect(() => {
     let active = true;
+    setIsLoading(true);
     Promise.allSettled([fetchAlertConfig(), fetchTargets()]).then(([configResult, targetResult]) => {
       if (!active) { return; }
       if (targetResult.status === 'fulfilled' && Array.isArray(targetResult.value?.targets)) {
@@ -175,6 +206,10 @@ export default function AlertConfig() {
     }).catch(() => {
       if (active) {
         setValidationError('Could not load alert settings. Please refresh and try again.');
+      }
+    }).finally(() => {
+      if (active) {
+        setIsLoading(false);
       }
     });
     return () => { active = false; };
@@ -255,6 +290,11 @@ export default function AlertConfig() {
   };
 
   const startResendCooldown = () => {
+    // Never run two countdowns at once.
+    if (resendIntervalRef.current) {
+      clearInterval(resendIntervalRef.current);
+      resendIntervalRef.current = null;
+    }
     setResendCooldownSeconds(60);
     const interval = setInterval(() => {
       setResendCooldownSeconds((prev) => {
@@ -265,10 +305,9 @@ export default function AlertConfig() {
         return prev - 1;
       });
     }, 1000);
+    resendIntervalRef.current = interval;
     return interval;
   };
-
-  let resendIntervalRef = null;
 
   const handleSendOtp = async () => {
     const emailValue = typeof email === 'string' ? email.trim() : '';
@@ -285,11 +324,11 @@ export default function AlertConfig() {
       setOtpVerified(false);
       setOtpCode('');
       setOtpSuccess(result?.message || `OTP sent to ${emailValue}.`);
-      resendIntervalRef = startResendCooldown();
+      startResendCooldown();
     } catch (error) {
       setOtpSent(false);
       setOtpVerified(false);
-      setOtpError(error?.message || 'Failed to send OTP. Please try again.');
+      setOtpError(localizeOtpMessage(error?.message) || 'Failed to send OTP. Please try again.');
     } finally {
       setIsSendingOtp(false);
     }
@@ -315,10 +354,10 @@ export default function AlertConfig() {
       setOtpSent(false);
       setOtpCode('');
       setOtpSuccess(result?.message || 'Alter Email verified successfully.');
-      if (resendIntervalRef) { clearInterval(resendIntervalRef); resendIntervalRef = null; }
+      if (resendIntervalRef.current) { clearInterval(resendIntervalRef.current); resendIntervalRef.current = null; }
       setResendCooldownSeconds(0);
     } catch (error) {
-      setOtpError(error?.message || 'Invalid or expired OTP. Please request a new one.');
+      setOtpError(localizeOtpMessage(error?.message) || 'Invalid or expired OTP. Please request a new one.');
     } finally {
       setIsVerifyingOtp(false);
     }
@@ -339,12 +378,11 @@ export default function AlertConfig() {
       setOtpVerified(false);
       setOtpCode('');
       setOtpSuccess(result?.message || `OTP resent to ${emailValue}.`);
-      if (resendIntervalRef) { clearInterval(resendIntervalRef); }
-      resendIntervalRef = startResendCooldown();
+      startResendCooldown();
     } catch (error) {
       setOtpSent(false);
       setOtpVerified(false);
-      setOtpError(error?.message || 'Failed to resend OTP. Please try again.');
+      setOtpError(localizeOtpMessage(error?.message) || 'Failed to resend OTP. Please try again.');
     } finally {
       setIsSendingOtp(false);
     }
@@ -360,6 +398,9 @@ export default function AlertConfig() {
     setOtpSent(Boolean(savedAlterEmail));
   };
   const handleTestNotifications = async () => {
+    if (isLoading) {
+      return;
+    }
     const settings = payload();
     const error = validateForm(settings);
     if (error) { setValidationError(error); setTestResult(''); return; }
@@ -384,6 +425,10 @@ export default function AlertConfig() {
   };
   const handleSaveSettings = async (e) => {
     e.preventDefault();
+    // Never save before the saved config has loaded, or after a failed load (would overwrite it with defaults).
+    if (isLoading || !config) {
+      return;
+    }
     // M5: Selected Schedules with zero selection
     if (applyTo === 'Selected Schedules' && scheduleIds.length === 0) {
       if (targets.length === 0) {
@@ -437,7 +482,8 @@ export default function AlertConfig() {
     <div className="alertconfig-page">
       <div className="alertconfig-container">
 
-        <form onSubmit={handleSaveSettings} className="alertconfig-form" noValidate>
+        <form onSubmit={handleSaveSettings} className="alertconfig-form" noValidate aria-busy={isLoading}>
+          {isLoading && <p className="alertconfig-channel-hint" role="status">Loading your saved alert settings...</p>}
           <div className="alertconfig-dropdown-group">
             <label className="alertconfig-field-label">Apply to Schedule</label>
             <select
@@ -700,7 +746,7 @@ export default function AlertConfig() {
             <button
               type="button"
               className="alertconfig-btn-test"
-              disabled={isTesting || testBlockedByVerification}
+              disabled={isLoading || isTesting || testBlockedByVerification}
               title={testBlockedByVerification ? 'Verify the alert email before sending a test notification.' : undefined}
               onClick={handleTestNotifications}
             >
@@ -724,8 +770,8 @@ export default function AlertConfig() {
     setTestResult(null);
   }
 }}>Reset</button>
-            <button type="submit" className="alertconfig-btn-save" disabled={isSaving}>
-              {isSaving ? 'Saving...' : (<><Save size={16} strokeWidth={2} /> Save Settings</>)}
+            <button type="submit" className="alertconfig-btn-save" disabled={isLoading || isSaving || !config}>
+              {isLoading ? 'Loading...' : isSaving ? 'Saving...' : (<><Save size={16} strokeWidth={2} /> Save Settings</>)}
             </button>
           </div>
         </form>

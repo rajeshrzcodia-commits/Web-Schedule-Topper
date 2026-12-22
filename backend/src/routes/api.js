@@ -16,6 +16,8 @@ const {
   sendConfirmation,
   sendConfiguredNotification,
   sendOtpEmail,
+  maskEmail,
+  UNVERIFIED_RECIPIENT_ERROR,
   generateOtp,
   hashOtp,
   OTP_EXPIRY_MINUTES,
@@ -25,7 +27,7 @@ const {
 } = require('../services/emailService');
 const { validateWebhookUrl } = require('../services/webhookSecurity');
 const { requireAuth } = require('../middleware/authMiddleware');
-const { alertTestLimiter, otpLimiter } = require('../middleware/rateLimit');
+const { alertTestLimiter, otpLimiter, targetCreateLimiter } = require('../middleware/rateLimit');
 const { getEffectivePlan } = require('../config/plans');
 const { normalizeEmail, isVerifiedAlertEmail } = require('../services/alertEmailVerification');
 
@@ -278,14 +280,13 @@ router.post('/api/alert-config/send-otp', requireAuth, otpLimiter, async (req, r
       return sendError(res, 400, 'Invalid email address.');
     }
 
-    const saved = await AlertConfig.findOne({ userId: req.user.id }).lean();
-    if (!saved) {
-      return sendError(res, 404, 'Alert configuration not found. Save settings first.');
-    }
+    // A first-time user may have no AlertConfig yet; the upsert below creates it so they can
+    // verify an alternate email before their first save.
+    const saved = (await AlertConfig.findOne({ userId: req.user.id }).lean()) || {};
 
     const now = new Date();
     if (saved.otpLockedUntil && new Date(saved.otpLockedUntil) > now) {
-      return sendError(res, 429, `OTP attempts are locked. Try again after ${new Date(saved.otpLockedUntil).toLocaleTimeString()}.`);
+      return sendError(res, 429, `OTP attempts are locked. Try again after ${new Date(saved.otpLockedUntil).toISOString()}.`);
     }
     if (saved.otpResendCooldownUntil && new Date(saved.otpResendCooldownUntil) > now) {
       const remaining = Math.ceil((new Date(saved.otpResendCooldownUntil).getTime() - now.getTime()) / 1000);
@@ -322,7 +323,7 @@ router.post('/api/alert-config/send-otp', requireAuth, otpLimiter, async (req, r
       await sendOtpEmail(smtpConfig, trimmedEmail, otpCode);
       res.json({ message: `OTP sent to ${trimmedEmail}.`, email: trimmedEmail, expiresInMinutes: OTP_EXPIRY_MINUTES });
     } catch (mailError) {
-      logger.error(`Failed to send OTP email to ${trimmedEmail}: ${mailError.message}`);
+      logger.error(`Failed to send OTP email to ${maskEmail(trimmedEmail)}: ${mailError.message}`);
       await AlertConfig.findOneAndUpdate({ userId: req.user.id }, { otpCode: '', otpExpiry: null });
       sendError(res, 502, 'Failed to send OTP email. Check SMTP configuration and try again.');
     }
@@ -356,37 +357,58 @@ router.post('/api/alert-config/verify-otp', requireAuth, otpLimiter, async (req,
     }
 
     if (saved.otpLockedUntil && new Date(saved.otpLockedUntil) > now) {
-      return sendError(res, 429, `OTP attempts are locked. Try again after ${new Date(saved.otpLockedUntil).toLocaleTimeString()}.`);
+      return sendError(res, 429, `OTP attempts are locked. Try again after ${new Date(saved.otpLockedUntil).toISOString()}.`);
     }
 
     if (!saved.otpCode || !saved.otpExpiry || new Date(saved.otpExpiry) <= now) {
       return sendError(res, 410, 'OTP has expired or is not available. Request a new OTP.');
     }
 
-    const otpAttempts = Number(saved.otpAttempts || 0) + 1;
-    const updateValues = { otpAttempts };
+    // Atomically claim one attempt so parallel guesses cannot share a single count.
+    // Each request gets a unique count, so at most OTP_MAX_ATTEMPTS guesses are ever compared.
+    const attempt = await AlertConfig.findOneAndUpdate(
+      { userId: req.user.id, otpLockedUntil: { $not: { $gt: now } } },
+      { $inc: { otpAttempts: 1 } },
+      { new: true }
+    ).lean();
+    if (!attempt) {
+      return sendError(res, 429, 'OTP attempts are locked. Try again later.');
+    }
+    // Re-check on the fresh document: a concurrent request may have used, locked or replaced the code.
+    if (!attempt.otpCode || !attempt.otpExpiry || new Date(attempt.otpExpiry) <= now) {
+      return sendError(res, 410, 'OTP has expired or is not available. Request a new OTP.');
+    }
 
-    const isMatch = saved.otpCode === hashOtp(trimmedOtp);
+    const otpAttempts = Number(attempt.otpAttempts || 0);
+    const lockout = {
+      otpLockedUntil: new Date(now.getTime() + OTP_LOCKOUT_MINUTES * 60 * 1000),
+      otpCode: '',
+      otpExpiry: null,
+    };
+    if (otpAttempts > OTP_MAX_ATTEMPTS) {
+      await AlertConfig.findOneAndUpdate({ userId: req.user.id }, lockout, { new: true, runValidators: true });
+      return sendError(res, 429, `Too many failed OTP attempts. Locked for ${OTP_LOCKOUT_MINUTES} minutes.`);
+    }
+
+    const isMatch = attempt.otpCode === hashOtp(trimmedOtp);
     if (isMatch) {
-      updateValues.alterEmailVerified = true;
-      updateValues.alertEmailVerified = isVerifiedAlertEmail(saved.alertEmail, { loginEmail: req.user.email, alertConfig: { alterEmail: saved.alterEmail, alterEmailVerified: true } });
-      updateValues.otpCode = '';
-      updateValues.otpExpiry = null;
-      updateValues.otpAttempts = 0;
-      updateValues.otpLockedUntil = null;
+      const updateValues = {
+        alterEmailVerified: true,
+        alertEmailVerified: isVerifiedAlertEmail(attempt.alertEmail, { loginEmail: req.user.email, alertConfig: { alterEmail: attempt.alterEmail, alterEmailVerified: true } }),
+        otpCode: '',
+        otpExpiry: null,
+        otpAttempts: 0,
+        otpLockedUntil: null,
+      };
       await AlertConfig.findOneAndUpdate({ userId: req.user.id }, updateValues, { new: true, runValidators: true });
       return res.json({ message: 'Alter Email verified successfully.', email: trimmedEmail, verified: true });
     }
 
     if (otpAttempts >= OTP_MAX_ATTEMPTS) {
-      updateValues.otpLockedUntil = new Date(now.getTime() + OTP_LOCKOUT_MINUTES * 60 * 1000);
-      updateValues.otpCode = '';
-      updateValues.otpExpiry = null;
-      await AlertConfig.findOneAndUpdate({ userId: req.user.id }, updateValues, { new: true, runValidators: true });
+      await AlertConfig.findOneAndUpdate({ userId: req.user.id }, lockout, { new: true, runValidators: true });
       return sendError(res, 429, `Too many failed OTP attempts. Locked for ${OTP_LOCKOUT_MINUTES} minutes.`);
     }
 
-    await AlertConfig.findOneAndUpdate({ userId: req.user.id }, updateValues, { new: true, runValidators: true });
     const remaining = OTP_MAX_ATTEMPTS - otpAttempts;
     return sendError(res, 400, `Invalid OTP. ${remaining} attempt(s) remaining.`);
   } catch (error) {
@@ -417,7 +439,7 @@ router.post('/api/alert-config/resend-otp', requireAuth, otpLimiter, async (req,
     }
 
     if (saved.otpLockedUntil && new Date(saved.otpLockedUntil) > now) {
-      return sendError(res, 429, `OTP attempts are locked. Try again after ${new Date(saved.otpLockedUntil).toLocaleTimeString()}.`);
+      return sendError(res, 429, `OTP attempts are locked. Try again after ${new Date(saved.otpLockedUntil).toISOString()}.`);
     }
     if (saved.otpResendCooldownUntil && new Date(saved.otpResendCooldownUntil) > now) {
       const remaining = Math.ceil((new Date(saved.otpResendCooldownUntil).getTime() - now.getTime()) / 1000);
@@ -457,7 +479,7 @@ router.post('/api/alert-config/resend-otp', requireAuth, otpLimiter, async (req,
       await sendOtpEmail(smtpConfig, trimmedEmail, otpCode);
       res.json({ message: `OTP resent to ${trimmedEmail}.`, email: trimmedEmail, expiresInMinutes: OTP_EXPIRY_MINUTES });
     } catch (mailError) {
-      logger.error(`Failed to resend OTP email to ${trimmedEmail}: ${mailError.message}`);
+      logger.error(`Failed to resend OTP email to ${maskEmail(trimmedEmail)}: ${mailError.message}`);
       await AlertConfig.findOneAndUpdate({ userId: req.user.id }, { otpCode: '', otpExpiry: null });
       sendError(res, 502, 'Failed to resend OTP email. Check SMTP configuration and try again.');
     }
@@ -485,11 +507,26 @@ router.get('/api/targets/:id', requireAuth, async (req, res) => {
   }
 });
 
-router.post('/api/targets', requireAuth, async (req, res) => {
+const ALLOWED_FREQUENCIES = [
+  'Every 15 Mins',
+  'Every 30 Mins',
+  'Every Hour',
+  'Every 6 Hours',
+  'Every 12 Hours',
+  'Daily',
+];
+
+router.post('/api/targets', requireAuth, targetCreateLimiter, async (req, res) => {
   try {
     const { url, name, scheduleTime, frequency, alertEmail, expectedStatusCode, active } = req.body;
-    if (alertEmail !== undefined && alertEmail !== null && typeof alertEmail !== 'string') {
-      return sendError(res, 400, 'alertEmail must be a string');
+    // Same type rules as PUT /api/targets/:id; type-check before any .trim() (null = not provided).
+    for (const [field, value] of Object.entries({ name, scheduleTime, frequency, alertEmail })) {
+      if (value !== undefined && value !== null && typeof value !== 'string') {
+        return sendError(res, 400, `${field} must be a string`);
+      }
+    }
+    if (active !== undefined && typeof active !== 'boolean') {
+      return sendError(res, 400, 'active must be a boolean');
     }
     const targetAlertEmail = typeof alertEmail === 'string' ? alertEmail.trim() : '';
     if (targetAlertEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetAlertEmail)) {
@@ -505,14 +542,6 @@ router.post('/api/targets', requireAuth, async (req, res) => {
       return sendError(res, 400, validation.reason || 'Invalid URL');
     }
 
-    const ALLOWED_FREQUENCIES = [
-      'Every 15 Mins',
-      'Every 30 Mins',
-      'Every Hour',
-      'Every 6 Hours',
-      'Every 12 Hours',
-      'Daily',
-    ];
     const trimmedFrequency = frequency && typeof frequency === 'string' ? frequency.trim() : '';
     if (trimmedFrequency && !ALLOWED_FREQUENCIES.includes(trimmedFrequency)) {
       return sendError(res, 400, 'Invalid check frequency');
@@ -593,7 +622,7 @@ router.post('/api/targets', requireAuth, async (req, res) => {
       const targetSmtpConfig = { ...config.smtp, to: effectiveTo };
       let timeoutId;
       try {
-        await Promise.race([
+        const sent = await Promise.race([
           sendConfirmation(targetSmtpConfig, effectiveTo, target),
           new Promise((resolve, reject) => {
             timeoutId = setTimeout(
@@ -605,8 +634,14 @@ router.post('/api/targets', requireAuth, async (req, res) => {
             );
           }),
         ]);
-        confirmationEmail.status = 'sent';
-        delete confirmationEmail.error;
+        if (sent === false) {
+          // Skipped: the recipient is not a verified address for this account.
+          confirmationEmail.status = 'skipped';
+          confirmationEmail.error = UNVERIFIED_RECIPIENT_ERROR;
+        } else {
+          confirmationEmail.status = 'sent';
+          delete confirmationEmail.error;
+        }
       } catch (mailError) {
         let safeMessage = mailError.message || 'SMTP delivery failed.';
         for (const secret of [config.smtp.user, config.smtp.pass]) {
@@ -621,6 +656,10 @@ router.post('/api/targets', requireAuth, async (req, res) => {
 
     res.status(201).json({ target, confirmationEmail });
   } catch (error) {
+    if (error instanceof mongoose.Error.ValidationError || error instanceof mongoose.Error.CastError) {
+      logger.warn(`Rejected invalid target for user ${req.user.id}: ${error.message}`);
+      return sendError(res, 400, 'Invalid target settings. Check the submitted values and try again.');
+    }
     sendError(res, 500, error.message);
   }
 });
@@ -633,6 +672,29 @@ router.put('/api/targets/:id', requireAuth, async (req, res) => {
 
     const { url, name, scheduleTime, frequency, alertEmail, expectedStatusCode, active } = req.body;
     const update = {};
+
+    // Same rules as POST /api/targets; type-check before any .trim().
+    for (const [field, value] of Object.entries({ name, scheduleTime, frequency, alertEmail })) {
+      if (value !== undefined && typeof value !== 'string') {
+        return sendError(res, 400, `${field} must be a string`);
+      }
+    }
+    if (alertEmail !== undefined && alertEmail.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(alertEmail.trim())) {
+      return sendError(res, 400, 'alertEmail must be a valid email address');
+    }
+    if (frequency !== undefined && frequency.trim() && !ALLOWED_FREQUENCIES.includes(frequency.trim())) {
+      return sendError(res, 400, 'Invalid check frequency');
+    }
+    let parsedExpectedStatusCode;
+    if (expectedStatusCode !== undefined) {
+      parsedExpectedStatusCode = expectedStatusCode !== null ? Number(expectedStatusCode) : 200;
+      if (!Number.isInteger(parsedExpectedStatusCode) || parsedExpectedStatusCode < 100 || parsedExpectedStatusCode > 599) {
+        return sendError(res, 400, 'expectedStatusCode must be an integer between 100 and 599');
+      }
+    }
+    if (active !== undefined && typeof active !== 'boolean') {
+      return sendError(res, 400, 'active must be a boolean');
+    }
 
     if (url !== undefined) {
       if (!url || typeof url !== 'string' || !url.trim()) {
@@ -652,7 +714,7 @@ router.put('/api/targets/:id', requireAuth, async (req, res) => {
     if (scheduleTime !== undefined) update.scheduleTime = scheduleTime.trim() || '00:00';
     if (frequency !== undefined) update.frequency = frequency.trim();
     if (alertEmail !== undefined) update.alertEmail = alertEmail.trim();
-    if (expectedStatusCode !== undefined) update.expectedStatusCode = expectedStatusCode;
+    if (expectedStatusCode !== undefined) update.expectedStatusCode = parsedExpectedStatusCode;
     if (active !== undefined) update.active = active;
 
     if (scheduleTime !== undefined || frequency !== undefined) {
@@ -660,7 +722,7 @@ router.put('/api/targets/:id', requireAuth, async (req, res) => {
       if (currentTarget) {
         const newScheduleTime = scheduleTime !== undefined ? scheduleTime.trim() || '00:00' : currentTarget.scheduleTime;
         const newFrequency = frequency !== undefined ? frequency.trim() : currentTarget.frequency;
-        update.nextRunAt = Target.computeNextRunAt({ scheduleTime: newScheduleTime, frequency: newFrequency });
+        update.nextRunAt = Target.computeNextRunAt({ scheduleTime: newScheduleTime, frequency: newFrequency, timezone: currentTarget.timezone });
       }
     }
 
@@ -674,6 +736,10 @@ router.put('/api/targets/:id', requireAuth, async (req, res) => {
     }
     res.json({ target });
   } catch (error) {
+    if (error instanceof mongoose.Error.ValidationError || error instanceof mongoose.Error.CastError) {
+      logger.warn(`Rejected invalid target update for user ${req.user.id}: ${error.message}`);
+      return sendError(res, 400, 'Invalid target settings. Check the submitted values and try again.');
+    }
     sendError(res, 500, error.message);
   }
 });
@@ -741,6 +807,9 @@ router.get('/api/results', requireAuth, async (req, res) => {
     const { url, status } = req.query;
     const limit = clampLimit(req.query.limit);
     const skip = Math.max(0, parseInt(req.query.skip, 10) || 0);
+    if (url !== undefined && typeof url !== 'string') {
+      return sendError(res, 400, 'url must be a string');
+    }
     const filter = {
       userId: req.user.id,
       ...(url ? { url } : {}),

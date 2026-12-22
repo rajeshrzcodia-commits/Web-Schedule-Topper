@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 const { config } = require('../config/env');
 const User = require('../models/User');
 const { createLogger } = require('../config/logger');
@@ -97,6 +98,11 @@ const requireAuth = async (req, res, next) => {
   try {
     decoded = verifyToken(token);
   } catch (error) {
+    return res.status(401).json({ error: 'Invalid or expired token' });
+  }
+
+  // A signed token with a malformed subject is still an invalid token, not a DB outage.
+  if (typeof decoded.userId !== 'string' || !mongoose.Types.ObjectId.isValid(decoded.userId)) {
     return res.status(401).json({ error: 'Invalid or expired token' });
   }
 

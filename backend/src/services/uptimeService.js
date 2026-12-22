@@ -14,6 +14,21 @@ const logger = createLogger('uptime');
 
 const DISALLOWED_TARGET_ERROR = 'Blocked: URL resolves to a private, internal or otherwise non-public address';
 
+// Fallback when SCAN_TIMEOUT_MS is unset: a target that never answers must not hold the scan cycle forever.
+const DEFAULT_SCAN_TIMEOUT_MS = 15000;
+// Uptime only needs the status code; cap the body so a huge response cannot exhaust memory.
+const MAX_RESPONSE_BYTES = 1_000_000;
+
+/**
+ * A body over MAX_RESPONSE_BYTES still means the server answered. axios rejects without a
+ * `response`, but the underlying request keeps the status code; return it, else null.
+ */
+const oversizeStatusCode = (error) => {
+  if (!error || error.code !== 'ERR_BAD_RESPONSE' || !/maxContentLength/.test(error.message || '')) return null;
+  const status = error.request && error.request.res && error.request.res.statusCode;
+  return Number.isInteger(status) ? status : null;
+};
+
 // SSRF guards applied to every request and every redirect hop.
 const strictGuards = { lookup: createSafeLookup(), beforeRedirect: createRedirectGuard() };
 // Only used when ALLOW_LOCAL_TARGETS=true outside production (see utils/urlSecurity).
@@ -29,6 +44,7 @@ const client = axios.create({
   },
   validateStatus: (status) => status < 500,
   maxRedirects: 5,
+  maxContentLength: MAX_RESPONSE_BYTES,
   // Never route through an environment proxy: the proxy would resolve the target
   // itself and bypass the DNS-rebinding guard.
   proxy: false,
@@ -39,6 +55,8 @@ axiosRetry(client, {
   retryDelay: axiosRetry.exponentialDelay,
   retryCondition: (error) => {
         if (isDisallowedError(error)) return false;
+        // The site answered; re-downloading an oversized body would only repeat the same result.
+        if (oversizeStatusCode(error) !== null) return false;
         if (axiosRetry.isNetworkOrIdempotentRequestError(error)) return true;
         if (error.response && error.response.status >= 500) return true;
     return false;
@@ -48,7 +66,7 @@ axiosRetry(client, {
 
 const checkUrl = async (url, options = {}) => {
   const {
-    timeoutMs = config.scan.timeoutMs,
+    timeoutMs = config.scan.timeoutMs || DEFAULT_SCAN_TIMEOUT_MS,
     maxRetries = config.scan.maxRetries,
     expectedStatusCode,
   } = options;
@@ -70,7 +88,7 @@ const checkUrl = async (url, options = {}) => {
 
   try {
     const response = await client.get(url, {
-      timeout: timeoutMs,
+      timeout: timeoutMs || DEFAULT_SCAN_TIMEOUT_MS,
       'axios-retry': { retries: maxRetries },
       ...(allowLocal ? localGuards : strictGuards),
     });
@@ -94,6 +112,21 @@ const checkUrl = async (url, options = {}) => {
   } catch (error) {
     const endTime = process.hrtime.bigint();
     const responseTimeMs = Number(endTime - startTime) / 1_000_000;
+
+    // Oversized body: judge the site by its status code, exactly like a normal response.
+    const oversizeStatus = oversizeStatusCode(error);
+    if (oversizeStatus !== null) {
+      const isOversizeSuccess =
+        (oversizeStatus >= 200 && oversizeStatus < 300)
+        || (expectedStatusCode !== undefined && expectedStatusCode !== null && oversizeStatus === expectedStatusCode);
+      return {
+        status: isOversizeSuccess ? 'up' : 'down',
+        statusCode: oversizeStatus,
+        responseTimeMs: Math.round(responseTimeMs),
+        error: isOversizeSuccess ? null : `Unexpected status code: ${oversizeStatus}`,
+      };
+    }
+
     const statusCode = error.response ? error.response.status : null;
 
     let message;
@@ -118,7 +151,7 @@ const checkUrl = async (url, options = {}) => {
 
 const checkTargets = async (targets, options = {}) => {
   const {
-    timeoutMs = config.scan.timeoutMs,
+    timeoutMs = config.scan.timeoutMs || DEFAULT_SCAN_TIMEOUT_MS,
     maxRetries = config.scan.maxRetries,
     concurrency = config.scan.concurrency,
   } = options;

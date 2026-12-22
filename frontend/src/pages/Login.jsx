@@ -28,7 +28,11 @@ export default function Login() {
   );
   const [theme, setTheme] = useState('light');
   const googleInitialized = useRef(false);
-  const next = new URLSearchParams(location.search).get('next');
+  // Only same-site paths ("/x", never "//host" or "/\host") are allowed as post-login redirects.
+  const rawNext = new URLSearchParams(location.search).get('next');
+  const next = rawNext && rawNext.startsWith('/') && !rawNext.startsWith('//') && !rawNext.includes('\\')
+    ? rawNext
+    : null;
 
   // Sync Login with the app-wide persisted theme (light/dark) so it never
   // renders stuck in the wrong theme when the rest of the app is in the other.

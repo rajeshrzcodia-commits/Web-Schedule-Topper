@@ -185,9 +185,10 @@ const sendAlert = async (smtpConfig, alert) => {
   }
 
   // H4: only verified addresses may receive alert email; unverified ones are skipped, never thrown.
+  // The site's own Alert Email (alert.trustedRecipients) is accepted without OTP.
   let unverifiedRecipients = [];
   try {
-    const { allowed, blocked } = await partitionRecipientsForUser(target.userId, recipients);
+    const { allowed, blocked } = await partitionRecipientsForUser(target.userId, recipients, { trustedEmails: alert.trustedRecipients });
     recipients = allowed;
     unverifiedRecipients = blocked;
   } catch (verifyError) {
@@ -322,11 +323,11 @@ const sendConfirmation = async (smtpConfig, toEmail, target) => {
     return false;
   }
 
-  // H4: same rule as sendAlert — only verified addresses may receive mail, so a user cannot
-  // make our SMTP account email arbitrary addresses by adding sites.
+  // H4: same rule as sendAlert. The site's own Alert Email (target.alertEmail) is accepted
+  // without OTP; any other non-login address still needs verification.
   let unverifiedRecipients = [];
   try {
-    const { allowed, blocked } = await partitionRecipientsForUser(target.userId, recipients);
+    const { allowed, blocked } = await partitionRecipientsForUser(target.userId, recipients, { trustedEmails: [target.alertEmail] });
     recipients = allowed;
     unverifiedRecipients = blocked;
   } catch (verifyError) {
@@ -485,7 +486,7 @@ const sendPasswordResetEmail = async (smtpConfig, toEmail, resetUrl, expiresInMi
 };
 
 const sendConfiguredNotification = async (settings, target, type = 'test', options = {}) => {
-  const message = { type, target: target || { name: 'Notification test', url: 'https://example.com' }, result: { status: type === 'recovery' ? 'up' : 'down', url: (target && target.url) || 'https://example.com', statusCode: null, responseTimeMs: null, error: type === 'test' ? 'Test notification' : null }, consecutiveFailures: 0 };
+  const message = { type, target: target || { name: 'Notification test', url: 'https://example.com' }, result: { status: type === 'recovery' ? 'up' : 'down', url: (target && target.url) || 'https://example.com', statusCode: null, responseTimeMs: null, error: type === 'test' ? 'Test notification' : null }, consecutiveFailures: 0, trustedRecipients: options.trustedRecipients };
   const deliveries = [];
   let emailSkipped = false;
   if (settings.emailEnabled) {
@@ -496,7 +497,7 @@ const sendConfiguredNotification = async (settings, target, type = 'test', optio
     let unverified = false;
     if (parseRecipients(to).length > 0 && message.target.userId) {
       try {
-        const { allowed } = await partitionRecipientsForUser(message.target.userId, parseRecipients(to));
+        const { allowed } = await partitionRecipientsForUser(message.target.userId, parseRecipients(to), { trustedEmails: options.trustedRecipients });
         unverified = allowed.length === 0;
       } catch (verifyError) {
         logger.warn(`Could not check alert recipient verification: ${verifyError.message}`);

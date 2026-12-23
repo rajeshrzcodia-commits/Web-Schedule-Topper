@@ -427,7 +427,19 @@ const runScanCycle = async (config, options = {}) => {
               scope.targetId && (userAlertConfig.scheduleIds || []).some((id) => String(id) === String(scope.targetId))
             );
             const eventEnabled = alertType === 'recovery' ? userAlertConfig.notifyUp : userAlertConfig.notifyDown;
-            if (!selected || !eventEnabled) continue;
+            if (!selected || !eventEnabled) {
+              await recordEmailEvent({
+                target: { ...result, _id: result.targetId || result._id },
+                eventType: 'alert',
+                alertType,
+                status: 'skipped',
+                error: !selected
+                  ? 'This schedule is not selected in Alert Configuration.'
+                  : `${alertType === 'recovery' ? 'Notify when UP' : 'Notify when DOWN'} is turned off in Alert Configuration.`,
+                scanResultId: persistedResult._id,
+              });
+              continue;
+            }
             const selectedScope = targetScopes.find((scope) =>
               userAlertConfig.applyTo !== 'Selected Schedules' || (userAlertConfig.scheduleIds || []).some((id) => String(id) === String(scope.targetId))
             ) || targetScopes[0];
@@ -444,13 +456,16 @@ const runScanCycle = async (config, options = {}) => {
                   onDelivered: (channel, destination) => deliveryReceipts.add(notificationReceiptKey(channel, destination)),
                 }
                 : {};
+              // Recipient priority: site Alert Email -> OTP-verified Alter Email -> login email.
               const selectedScopeEmail = selectedScope && isValidEmail(selectedScope.alertEmail) ? selectedScope.alertEmail.trim() : '';
+              const verifiedAlterEmail = userAlertConfig.alterEmailVerified && isValidEmail(userAlertConfig.alterEmail) ? userAlertConfig.alterEmail.trim() : '';
               const selectedOwnerEmail = selectedScope && isValidEmail(selectedScope.ownerEmail) ? selectedScope.ownerEmail.trim() : '';
               const ownerEmail = isValidEmail(result.ownerEmail) ? result.ownerEmail.trim() : '';
-              const emailRecipient = selectedScopeEmail || selectedOwnerEmail || ownerEmail;
+              const emailRecipient = selectedScopeEmail || verifiedAlterEmail || selectedOwnerEmail || ownerEmail;
               const deliveries = await sendConfiguredNotification(userAlertConfig, notificationTarget, alertType, {
                 ...deliveryOptions,
                 emailRecipient,
+                trustedRecipients: selectedScopeEmail ? [selectedScopeEmail] : [],
               });
               deliveryAttempted = true;
               deliverySucceeded = Array.isArray(deliveries) && deliveries.length > 0;
@@ -528,6 +543,8 @@ const runScanCycle = async (config, options = {}) => {
                   previousResult,
                   consecutiveFailures,
                   scanResultId: persistedResult._id,
+                  // The site's own Alert Email is delivered without OTP verification.
+                  trustedRecipients: scope.alertEmail === targetAlertEmail ? [targetAlertEmail] : [],
                 });
                 if (sent === true) {
                   logger.info(`Alert sent (${alertType}) for ${result.name || result.url}`);

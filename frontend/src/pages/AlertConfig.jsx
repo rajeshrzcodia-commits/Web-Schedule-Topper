@@ -14,6 +14,9 @@ import './AlertConfig.css';
 
 const DEFAULT_EMAIL = 'default_user@example.com';
 
+// Same normalization as the backend, so "User@X.com" and "user@x.com" are treated as one address.
+const normalizeEmail = (value) => (typeof value === 'string' ? value.trim().toLowerCase() : '');
+
 // The backend sends OTP lockout times as ISO strings; show them in the user's local time.
 const localizeOtpMessage = (message) => (
   typeof message === 'string'
@@ -135,6 +138,8 @@ export default function AlertConfig() {
   // Alter Email + OTP verification state
   const [otpSent, setOtpSent] = useState(false);
   const [otpVerified, setOtpVerified] = useState(false);
+  // The Alter Email the server already holds as OTP-verified, so re-entering it needs no new OTP.
+  const [savedVerifiedAlterEmail, setSavedVerifiedAlterEmail] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [otpError, setOtpError] = useState('');
   const [otpSuccess, setOtpSuccess] = useState('');
@@ -151,6 +156,7 @@ export default function AlertConfig() {
   // Persists across renders so the OTP resend countdown can always be cleared.
   const resendIntervalRef = useRef(null);
   const toastTimeoutRef = useRef(null);
+  const emailInputRef = useRef(null);
 
   useEffect(() => () => {
     if (resendIntervalRef.current) {
@@ -194,6 +200,7 @@ export default function AlertConfig() {
         const savedAlterEmailVerified = Boolean(saved.alterEmailVerified);
         setEmail(savedAlterEmail || serverConfig.alertEmail);
         setOtpVerified(savedAlterEmailVerified && savedAlterEmail ? savedAlterEmailVerified : false);
+        setSavedVerifiedAlterEmail(savedAlterEmailVerified ? savedAlterEmail : '');
         setOtpSent(Boolean(savedAlterEmail && savedAlterEmailVerified));
         setSlackEnabled(serverConfig.slackEnabled); setSlackWebhook(serverConfig.slackWebhook);
         setWebhookEnabled(serverConfig.webhookEnabled); setWebhookUrl(serverConfig.webhookUrl);
@@ -275,8 +282,8 @@ export default function AlertConfig() {
   // ---- Alter Email + OTP handlers ----
 
   const isAlterEmailDifferent = (emailValue) => {
-    const trimmed = typeof emailValue === 'string' ? emailValue.trim() : '';
-    return Boolean(trimmed) && trimmed !== userEmail;
+    const normalized = normalizeEmail(emailValue);
+    return Boolean(normalized) && normalized !== normalizeEmail(userEmail);
   };
 
   const resetOtpState = () => {
@@ -351,6 +358,7 @@ export default function AlertConfig() {
     try {
       const result = await verifyOtp({ email: emailValue, otp: code });
       setOtpVerified(true);
+      setSavedVerifiedAlterEmail(emailValue);
       setOtpSent(false);
       setOtpCode('');
       setOtpSuccess(result?.message || 'Alter Email verified successfully.');
@@ -395,6 +403,7 @@ export default function AlertConfig() {
     // Restore OTP verified state from saved config
     const savedAlterEmail = typeof saved.alterEmail === 'string' ? saved.alterEmail : '';
     setOtpVerified(Boolean(saved.alterEmailVerified) && Boolean(savedAlterEmail));
+    setSavedVerifiedAlterEmail(saved.alterEmailVerified ? savedAlterEmail : '');
     setOtpSent(Boolean(savedAlterEmail));
   };
   const handleTestNotifications = async () => {
@@ -443,7 +452,7 @@ export default function AlertConfig() {
     if (error) { setValidationError(error); return; }
     // Block save when an unverified Alter Email is set.
     if (settings.alterEmail && !otpVerified) {
-      setValidationError('Please verify the Alter Email with OTP before saving.');
+      setValidationError('Please verify the new email with OTP before saving.');
       return;
     }
     setValidationError('');
@@ -477,6 +486,8 @@ export default function AlertConfig() {
   const defaultEmail = (user && user.email) || DEFAULT_EMAIL;
   // The login email is verified by default; any other address needs OTP verification (enforced server-side too).
   const alertEmailIsVerified = !isAlterEmailDifferent(email) || otpVerified;
+  // Inline Verify only for a different, unverified email with no OTP pending.
+  const showInlineVerify = isAlterEmailDifferent(email) && !otpVerified && !otpSent;
   const testBlockedByVerification = emailEnabled && !alertEmailIsVerified;
   return (
     <div className="alertconfig-page">
@@ -528,6 +539,7 @@ export default function AlertConfig() {
                     <Mail size={14} strokeWidth={1.6} />
                   </span>
                   <input
+                    ref={emailInputRef}
                     type="email"
                     placeholder="default_user@example.com"
                     className="alertconfig-field-input"
@@ -535,8 +547,13 @@ export default function AlertConfig() {
                     onChange={(e) => {
                       const nextEmail = e.target.value.trim();
                       setEmail(nextEmail);
-                      // Reset OTP verification if the user edits the Alter Email after verifying.
-                      if (otpVerified && isAlterEmailDifferent(nextEmail)) {
+                      // Re-entering the already verified Alter Email keeps it verified (no Verify button).
+                      if (savedVerifiedAlterEmail && normalizeEmail(nextEmail) === normalizeEmail(savedVerifiedAlterEmail)) {
+                        setOtpVerified(true);
+                        setOtpError('');
+                        setOtpSuccess('');
+                      } else if ((otpVerified || otpSent) && isAlterEmailDifferent(nextEmail)) {
+                        // Editing the Alter Email invalidates a verified state or a pending OTP.
                         setOtpVerified(false);
                         setOtpSent(false);
                         setOtpCode('');
@@ -547,34 +564,48 @@ export default function AlertConfig() {
                     }}
                     disabled={!emailEnabled}
                   />
+                  {/* Inline status: Verified badge, or a Verify button for a new unverified email. */}
+                  {email.trim() && alertEmailIsVerified && (
+                    <span className="alertconfig-verify-badge is-verified" role="status" style={{ alignSelf: 'center', marginRight: '6px' }}>
+                      Verified
+                    </span>
+                  )}
+                  {showInlineVerify && (
+                    <button
+                      type="button"
+                      className="alertconfig-btn-alter"
+                      style={{ height: '30px', marginRight: '5px', flexShrink: 0, background: '#16a34a', color: '#ffffff', border: 'none', borderRadius: '6px', padding: '4px 12px', fontSize: '13px', fontWeight: 500, cursor: 'pointer' }}
+                      onMouseEnter={(e) => { if (!e.currentTarget.disabled) { e.currentTarget.style.background = '#15803d'; } }}
+                      onMouseLeave={(e) => { e.currentTarget.style.background = '#16a34a'; }}
+                      disabled={isSendingOtp || !emailEnabled}
+                      onClick={handleSendOtp}
+                    >
+                      {isSendingOtp ? 'Sending OTP...' : 'Verify'}
+                    </button>
+                  )}
+                  {isAlterEmailDifferent(email) && !alertEmailIsVerified && otpSent && (
+                    <span className="alertconfig-verify-badge is-unverified" role="status" style={{ alignSelf: 'center', marginRight: '6px' }}>
+                      Unverified
+                    </span>
+                  )}
                 </div>
-                {email.trim() && (
-                  <span
-                    className={`alertconfig-verify-badge ${alertEmailIsVerified ? 'is-verified' : 'is-unverified'}`}
-                    role="status"
-                  >
-                    {alertEmailIsVerified ? 'Verified' : 'Unverified — Verification required'}
-                  </span>
+                {!isAlterEmailDifferent(email) && (
+                  <>
+                    <p className="alertconfig-channel-hint">
+                      Default registered email: {defaultEmail}
+                    </p>
+                    <p className="alertconfig-channel-hint">
+                      Using your login email. Enter a different email to verify via OTP.
+                    </p>
+                  </>
                 )}
-                <p className="alertconfig-channel-hint">
-                  Default registered email: {defaultEmail}
-                </p>
 
-                {/* Alter Email OTP verification UI */}
-                {isAlterEmailDifferent(email) && (
+                {/* Alter Email OTP verification UI (Verify button is inline in the input above) */}
+                {isAlterEmailDifferent(email) && (otpVerified || otpSent || otpError || otpSuccess) && (
                   <div className="alertconfig-otp-group">
                     {!otpVerified && (
                       <>
-                        {!otpSent ? (
-                          <button
-                            type="button"
-                            className="alertconfig-btn-alter"
-                            disabled={isSendingOtp}
-                            onClick={handleSendOtp}
-                          >
-                            {isSendingOtp ? 'Sending OTP...' : 'Verify'}
-                          </button>
-                        ) : (
+                        {otpSent && (
                           <>
                             <OTPBoxes
                               value={otpCode}
@@ -619,13 +650,17 @@ export default function AlertConfig() {
                     )}
                     {otpVerified && (
                       <>
-                        <span className="alertconfig-channel-hint alertconfig-otp-verified">
-                          ✔ Alter Email verified
+                        <span className="alertconfig-channel-hint alertconfig-otp-verified" role="status">
+                          {otpSuccess ? '✓ Email changed and verified' : '✔ Alter Email verified'}
                         </span>
                         <button
                           type="button"
                           className="alertconfig-btn-alter alertconfig-btn-resend"
-                          onClick={handleSendOtp}
+                          onClick={() => {
+                            // Let the user type a new address; the inline Verify button appears once it differs.
+                            emailInputRef.current?.focus();
+                            emailInputRef.current?.select();
+                          }}
                         >
                             Change Email
                         </button>

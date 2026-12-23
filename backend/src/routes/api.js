@@ -36,7 +36,7 @@ const logger = createLogger('api');
 const MAX_RESULT_LIMIT = 1000;
 const DEFAULT_RESULT_LIMIT = 100;
 const CONFIRMATION_EMAIL_TIMEOUT_MS = 20000;
-const alertConfigDefaults = (email = '') => ({ applyTo: 'All Schedules', scheduleIds: [], emailEnabled: false, alertEmail: email, slackEnabled: false, slackWebhook: '', webhookEnabled: false, webhookUrl: '', notifyDown: false, notifyUp: false, failureThreshold: 3 });
+const alertConfigDefaults = (email = '') => ({ applyTo: 'All Schedules', scheduleIds: [], emailEnabled: true, alertEmail: email, slackEnabled: false, slackWebhook: '', webhookEnabled: false, webhookUrl: '', notifyDown: true, notifyUp: true, failureThreshold: 3 });
 
 const validateAlertConfig = (body) => {
   const fields = ['emailEnabled', 'slackEnabled', 'webhookEnabled', 'notifyDown', 'notifyUp'];

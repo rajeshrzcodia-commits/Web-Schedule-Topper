@@ -42,6 +42,7 @@ export default function NewCheck() {
   const [lastTestResult, setLastTestResult] = useState(null);
   const [siteUrlError, setSiteUrlError] = useState(null);
   const [alertEmailError, setAlertEmailError] = useState(null);
+  const [confirmationNotice, setConfirmationNotice] = useState(null);
 
   const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -72,6 +73,7 @@ export default function NewCheck() {
     e.preventDefault();
     setIsSaving(true);
     setSaveError(null);
+    setConfirmationNotice(null);
 
     const urlError = validateSiteUrl(siteUrl);
     if (urlError) {
@@ -100,12 +102,22 @@ export default function NewCheck() {
         active: true,
       };
 
-      await createTarget(payload);
+      const response = await createTarget(payload);
       setSaveError(null);
       setLastTestResult(null);
       // The backend starts the initial scan asynchronously. Live Monitor owns
       // status polling and can show Checking... while the result is pending.
       setScanStatus('running');
+      const confirmation = response?.confirmationEmail;
+      if (confirmation && confirmation.status !== 'sent') {
+        // Monitoring has started; stay here so the user sees why no confirmation email arrived.
+        const recipient = confirmation.to ? ` to ${confirmation.to}` : '';
+        const reason = confirmation.error ? ` ${confirmation.error}` : '';
+        setConfirmationNotice(`Site added and monitoring started, but the confirmation email${recipient} was ${confirmation.status === 'skipped' ? 'skipped' : 'not sent'}.${reason}`);
+        setSiteUrl('');
+        setScheduleName('');
+        return;
+      }
       navigate('/dashboard/live-monitor');
     } catch (error) {
       if (error instanceof ApiError) {
@@ -239,6 +251,9 @@ export default function NewCheck() {
               onBlur={() => setAlertEmailError(validateAlertEmail(alertEmail))}
             />
           </div>
+          <p style={{ marginTop: '6px', color: '#6B7280', fontSize: '12px' }}>
+            Leave blank to use your login email.
+          </p>
           {alertEmailError && (
             <p className="error-message" style={{ marginTop: '6px', color: '#DC2626', fontSize: '12px' }}>
               {alertEmailError}
@@ -279,6 +294,18 @@ export default function NewCheck() {
         {saveError && (
           <p className="error-message" style={{ marginTop: '8px', color: '#DC2626', fontSize: '12px' }}>
             {saveError}
+          </p>
+        )}
+        {confirmationNotice && (
+          <p role="status" style={{ marginTop: '8px', color: '#B45309', fontSize: '12px' }}>
+            {confirmationNotice}{' '}
+            <button
+              type="button"
+              onClick={() => navigate('/dashboard/live-monitor')}
+              style={{ background: 'none', border: 'none', padding: 0, color: '#2563EB', fontSize: '12px', textDecoration: 'underline', cursor: 'pointer' }}
+            >
+              Go to Live Monitor
+            </button>
           </p>
         )}
         {scanStatus === 'running' && (

@@ -86,6 +86,7 @@ const isTargetDue = (target, now) => {
 };
 
 const ALERT_THRESHOLD_COOLDOWN_MS = 15 * 60 * 1000;
+const DOWN_RECHECK_INTERVAL_MS = 15 * 60 * 1000;
 const thresholdAlertTimestamps = new Map();
 const thresholdDeliveryReceipts = new Map();
 
@@ -350,7 +351,7 @@ const runScanCycle = async (config, options = {}) => {
 
     const results = checkTargetsInBatches(targets, {
       timeoutMs: config.scan.timeoutMs,
-      maxRetries: targetId ? 0 : config.scan.maxRetries,
+      maxRetries: config.scan.maxRetries,
       batchSize: resolveBatchSize(config.scan.concurrency),
     });
 
@@ -381,7 +382,14 @@ const runScanCycle = async (config, options = {}) => {
         }
 
         if (result.targetId) {
-          const nextRunAt = computeNextDue(result, scheduledAt);
+          const normalNextRun = computeNextDue(result, scheduledAt);
+          let nextRunAt = normalNextRun;
+          if (result.status === 'down') {
+            // While DOWN, re-check within 15 minutes so recovery is detected quickly;
+            // a sooner normal run is never delayed. UP results return to the normal frequency.
+            const retryNextRun = new Date(Date.now() + DOWN_RECHECK_INTERVAL_MS);
+            if (retryNextRun < normalNextRun) nextRunAt = retryNextRun;
+          }
           await updateTargetRunTimes(result.targetId, scheduledAt, nextRunAt);
         }
 

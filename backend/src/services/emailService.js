@@ -83,6 +83,30 @@ const escapeHtml = (value) =>
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 
+// Email timestamps are shown in IST (Asia/Kolkata), e.g. "23 Dec 2026, 01:00:00 pm IST".
+const formatIST = (dateInput = new Date()) => {
+  const date = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(date.getTime())) return String(dateInput);
+  return (
+    date.toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true,
+    }) + ' IST'
+  );
+};
+
+// Schedule times are interpreted in IST; label them unless already labelled.
+const formatScheduleTimeIST = (scheduleTime) => {
+  const value = String(scheduleTime || '00:00');
+  return value.includes('IST') ? value : `${value} IST`;
+};
+
 const renderUrl = (url) => {
   const safe = escapeHtml(url);
   try {
@@ -240,7 +264,7 @@ const sendAlert = async (smtpConfig, alert) => {
     : '';
   const previousTimestampRow = previousResult
     ? `<tr><td style="font-weight:bold;">Previous Timestamp</td><td>${escapeHtml(
-        new Date(previousResult.timestamp).toISOString()
+        formatIST(previousResult.timestamp)
       )}</td></tr>`
     : '';
 
@@ -266,7 +290,7 @@ const sendAlert = async (smtpConfig, alert) => {
         result.error ?? 'None'
       )}</td></tr>
       <tr><td style="font-weight:bold;">Timestamp</td><td>${escapeHtml(
-        new Date().toISOString()
+        formatIST(new Date())
       )}</td></tr>
       ${previousStatusRow}
       ${previousTimestampRow}
@@ -366,10 +390,10 @@ const sendConfirmation = async (smtpConfig, toEmail, target) => {
       <tr><td style="font-weight:bold;">Target</td><td>${targetLabel}</td></tr>
       <tr><td style="font-weight:bold;">URL</td><td>${renderUrl(target.url)}</td></tr>
       <tr><td style="font-weight:bold;">Frequency</td><td>${escapeHtml(target.frequency || 'Daily')}</td></tr>
-      <tr><td style="font-weight:bold;">Schedule Time</td><td>${escapeHtml(target.scheduleTime || '00:00')}</td></tr>
+      <tr><td style="font-weight:bold;">Schedule Time</td><td>${escapeHtml(formatScheduleTimeIST(target.scheduleTime))}</td></tr>
       <tr><td style="font-weight:bold;">Alert Email</td><td>${escapeHtml(toEmail)}</td></tr>
       <tr><td style="font-weight:bold;">Status</td><td>Active</td></tr>
-      <tr><td style="font-weight:bold;">Timestamp</td><td>${escapeHtml(new Date().toISOString())}</td></tr>
+      <tr><td style="font-weight:bold;">Timestamp</td><td>${escapeHtml(formatIST(new Date()))}</td></tr>
     </table>
     <p style="margin-top:20px; color:#666; font-size:12px;">
       You have been added to uptime monitoring. You will receive alerts when this site goes down or recovers.
